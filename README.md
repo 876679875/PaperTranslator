@@ -46,7 +46,7 @@
 
 ### 首次安装
 1. 前往 [GitHub Releases](https://github.com/876679875/PaperTranslator/releases) 下载最新版的 **`PaperTranslator-vX.Y.Z-Setup.exe`**。
-2. 双击运行安装向导（默认安装至 `C:\Program Files\PaperTranslator`）。安装包已内置离线 RapidOCR 模型、版面识别模型与 15 套常用中英文字体，首次翻译中英文无需额外下载大文件。
+2. 双击运行安装向导（默认安装至 `C:\Program Files\PaperTranslator`）。安装包已内置离线 RapidOCR 模型、版面识别模型与 12 套核心科研中英文字体，首次翻译中英文无需额外下载大文件。
 3. 安装完成后双击桌面 **「科研论文双语翻译工具」** 图标即可使用。
 
 ### 在线自动升级
@@ -147,8 +147,8 @@ uv run pytest tests/ -k "not bridge_server and not mock_server" -v
 1. 同步更新 `src/config.py`（`APP_VERSION`）、`pyproject.toml`、`version_info.txt` 中的版本号，并在下方 `## 更新日志` 补写 `### vX.Y.Z` 条目（若底层依赖或内置模型变化，同步递增 `RUNTIME_REVISION`）。
 2. 提交推送至 `main` 后打标签推送：
    ```powershell
-   git tag -a v1.5.1 -m "PaperTranslator v1.5.1"
-   git push origin v1.5.1
+   git tag -a v1.5.2 -m "PaperTranslator v1.5.2"
+   git push origin v1.5.2
    ```
 3. GitHub Actions（`windows-latest`）会自动完成单测、重建 Zotero XPI、拉取离线 RapidOCR 模型与 15 套中英文字体、通过 Inno Setup 6 编译 `Setup.exe` 与 `Update.exe`、发布 GitHub Release、回写 `latest.json` 到 `main` 分支并刷新 jsDelivr 缓存。
 
@@ -156,7 +156,7 @@ uv run pytest tests/ -k "not bridge_server and not mock_server" -v
 安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（`winget install JRSoftware.InnoSetup`）后运行：
 
 ```powershell
-uv run python build_release.py --version 1.5.1 --update-manifest
+uv run python build_release.py --version 1.5.2 --update-manifest
 ```
 
 若仅需生成本地免安装压缩包，可追加 `--portable-zip` 参数。
@@ -164,6 +164,14 @@ uv run python build_release.py --version 1.5.1 --update-manifest
 ---
 
 ## 更新日志
+
+### v1.5.2
+
+- **大幅瘦身安装包与增量更新包体积（保持快速解压体验不变）**：
+  - 消除 PyInstaller 双入口重复打包：GUI 主程序不再冗余打入翻译内核与科学计算库字节码，主程序体积由 25.6 MB 缩减至数 MB，后续轻量增量更新包（`Update.exe`）体积同步显著缩小。
+  - 移除 PDF 翻译不使用的 OpenCV FFmpeg 视频编解码库（节省约 39 MB 解压体积），保持图像处理与扫描件离线 OCR 零影响。
+  - 精简内置字库至 12 套核心科研中英文字体（保留思源宋体/黑体与 Noto Serif/Sans 全族，移除霞鹜文楷与 GoNotoKurrent 节省约 53 MB），并将中英文 fallback 字体族重定向至内置字体，确保翻译中英文依然完全离线开箱即用。
+  - 底层打包布局优化，`RUNTIME_REVISION` 递增至 `2`（已安装旧版点击「检查更新」将自动拉取瘦身后的完整安装包并清理旧运行库冗余文件）。
 
 ### v1.5.1
 

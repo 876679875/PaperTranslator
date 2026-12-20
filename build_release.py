@@ -73,7 +73,37 @@ EXCLUDE_MODULES = [
     "rapidocr.inference_engine.tensorrt",
 ]
 
-# 打包后可安全删除的未用 Qt 二进制（仅保留 QtCore / QtGui / QtWidgets 与 Windows 平台插件）
+# GUI 主进程无需打包的翻译内核与重型科学计算包（仅打入 _internal/pbt_worker.exe，避免双份 ~25 MB PYZ 冗余）
+GUI_ONLY_EXCLUDES = [
+    "babeldoc",
+    "rapidocr",
+    "engine_worker",
+    "cv2",
+    "scipy",
+    "sklearn",
+    "skimage",
+    "onnx",
+    "onnxruntime",
+    "pymupdf",
+    "fitz",
+    "openai",
+    "httpx",
+    "httpcore",
+    "tiktoken",
+    "tiktoken_ext",
+    "shapely",
+    "pyclipper",
+    "omegaconf",
+    "numpy",
+    "PIL",
+    "lxml",
+    "cryptography",
+    "rich",
+    "peewee",
+    "yaml",
+]
+
+# 打包后可安全删除的未用 Qt 与 OpenCV 视频编解码二进制（PDF 翻译无需 FFmpeg 视频库，省 ~39 MB）
 PRUNE_QT_GLOBS = [
     "Qt6Quick*.dll",
     "Qt6Qml*.dll",
@@ -86,6 +116,10 @@ PRUNE_QT_GLOBS = [
     "Qt6ShaderTools*.dll",
     "opengl32sw.dll",
     "d3dcompiler_47.dll",
+]
+
+PRUNE_INTERNAL_GLOBS = [
+    "cv2/opencv_videoio_ffmpeg*.dll",
 ]
 
 
@@ -317,6 +351,7 @@ def _write_worker_version_info(target_version: str) -> Path:
 def _write_spec_file(version: str) -> Path:
     spec_path = ROOT_DIR / f"{APP_NAME}.spec"
     excludes_repr = repr(EXCLUDE_MODULES)
+    gui_excludes_repr = repr(EXCLUDE_MODULES + GUI_ONLY_EXCLUDES)
     icon_repr = repr(str(ROOT_DIR / "assets" / "app_icon.ico"))
     version_file_repr = repr(str(ROOT_DIR / "version_info.txt"))
     worker_version_file_repr = repr(str(_write_worker_version_info(version)))
@@ -337,7 +372,18 @@ extra_bins = []
 for pkg in ("onnxruntime", "rtree", "freetype", "hyperscan", "shapely"):
     extra_bins += collect_dynamic_libs(pkg)
 
-common_hidden = (
+gui_hidden = [
+    "main_window",
+    "config",
+    "glossary",
+    "history",
+    "runner",
+    "library_scanner",
+    "bridge_server",
+    "updater",
+]
+
+worker_hidden = (
     babeldoc_hidden
     + rapidocr_hidden
     + [
@@ -348,27 +394,19 @@ common_hidden = (
         "omegaconf",
         "colorlog",
         "engine_worker",
-        "main_window",
-        "config",
-        "glossary",
-        "history",
-        "runner",
-        "library_scanner",
-        "bridge_server",
-        "updater",
     ]
 )
 
 gui_a = Analysis(
     [{app_script_repr}],
     pathex=[{src_repr}],
-    binaries=babeldoc_bins + extra_bins,
-    datas=babeldoc_datas + rapidocr_datas,
-    hiddenimports=common_hidden,
+    binaries=[],
+    datas=[],
+    hiddenimports=gui_hidden,
     hookspath=[],
     hooksconfig={{}},
     runtime_hooks=[],
-    excludes={excludes_repr},
+    excludes={gui_excludes_repr},
     noarchive=False,
 )
 
@@ -377,7 +415,7 @@ worker_a = Analysis(
     pathex=[{src_repr}],
     binaries=babeldoc_bins + extra_bins,
     datas=babeldoc_datas + rapidocr_datas,
-    hiddenimports=common_hidden,
+    hiddenimports=worker_hidden,
     hookspath=[],
     hooksconfig={{}},
     runtime_hooks=[],
@@ -461,28 +499,35 @@ def run_pyinstaller(version: str) -> None:
 
 
 def prune_qt_binaries() -> None:
-    print("[2/4] 正在裁剪未使用的 Qt 组件与多语种包...")
-    pyside_dir = APP_DIST_DIR / "_internal" / "PySide6"
-    if not pyside_dir.is_dir():
-        return
+    print("[2/4] 正在裁剪未使用的 Qt 组件、多语种包与 OpenCV 视频编解码库...")
+    internal_dir = APP_DIST_DIR / "_internal"
+    pyside_dir = internal_dir / "PySide6"
+    if pyside_dir.is_dir():
+        for pattern in PRUNE_QT_GLOBS:
+            for file_path in pyside_dir.rglob(pattern):
+                try:
+                    file_path.unlink()
+                except OSError:
+                    pass
 
-    for pattern in PRUNE_QT_GLOBS:
-        for file_path in pyside_dir.rglob(pattern):
+        for unused_dir_name in ("qml", "metatypes", "typesystems", "include", "glue"):
+            target = pyside_dir / unused_dir_name
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+
+        trans_dir = pyside_dir / "translations"
+        if trans_dir.is_dir():
+            for qm in trans_dir.glob("*.qm"):
+                if qm.name.lower() not in ("qtbase_zh_cn.qm", "qt_zh_cn.qm"):
+                    qm.unlink(missing_ok=True)
+
+    # 移除 PDF 翻译不使用的 OpenCV FFmpeg 视频编解码库（约 39 MB）
+    for rel_glob in PRUNE_INTERNAL_GLOBS:
+        for file_path in internal_dir.glob(rel_glob):
             try:
                 file_path.unlink()
             except OSError:
                 pass
-
-    for unused_dir_name in ("qml", "metatypes", "typesystems", "include", "glue"):
-        target = pyside_dir / unused_dir_name
-        if target.is_dir():
-            shutil.rmtree(target, ignore_errors=True)
-
-    trans_dir = pyside_dir / "translations"
-    if trans_dir.is_dir():
-        for qm in trans_dir.glob("*.qm"):
-            if qm.name.lower() not in ("qtbase_zh_cn.qm", "qt_zh_cn.qm"):
-                qm.unlink(missing_ok=True)
 
 
 def copy_runtime_resources() -> None:

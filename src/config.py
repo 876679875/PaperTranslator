@@ -172,10 +172,10 @@ def get_default_data_dir() -> Path:
     return fallback
 
 
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 GITHUB_REPO = "876679875/PaperTranslator"
 # 仅在打包底层依赖（PySide6 / babeldoc / rapidocr / 预置模型缓存）变化时递增，用于区分轻量增量更新与完整安装包升级
-RUNTIME_REVISION = 1
+RUNTIME_REVISION = 2
 
 REASONING_EFFORT_OPTIONS: tuple[tuple[str, str], ...] = (
     ("default", "默认（由模型自动决定）"),

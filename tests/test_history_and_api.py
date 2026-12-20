@@ -242,3 +242,17 @@ def test_staging_blocks_history_db(tmp_path: Path) -> None:
     (staging / "data" / "history.db").write_bytes(b"sqlite")
     with pytest.raises(RuntimeError, match="隐私安全阻断"):
         build_release.assert_staging_clean(staging)
+
+
+def test_trim_cn_en_font_families_uses_only_bundled_fonts() -> None:
+    from babeldoc.assets import embedding_assets_metadata as meta
+
+    ew._trim_cn_en_font_families()
+    assert len(ew.BUNDLED_CN_EN_FONTS) == 12
+    assert "LXGWWenKaiGB-Regular.1.520.ttf" not in ew.BUNDLED_CN_EN_FONTS
+    assert "GoNotoKurrent-Regular.ttf" not in ew.BUNDLED_CN_EN_FONTS
+    for family in (meta.CN_FONT_FAMILY, meta.EN_FONT_FAMILY):
+        for group, fonts in family.items():
+            assert fonts, f"{group} 字体组不应为空"
+            assert set(fonts).issubset(ew.BUNDLED_CN_EN_FONTS), f"{group} 包含未内置字体：{fonts}"
+

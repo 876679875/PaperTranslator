@@ -39,10 +39,11 @@ def _load_app_icon():
 def main() -> int:
     multiprocessing.freeze_support()
 
-    # 打包为 exe 后，主程序通过 `--worker ...` 拉起自身执行流式翻译任务，不初始化 Qt 界面
+    # 兼容开发模式 `--worker` 调用；使用动态导入避免 PyInstaller 将翻译内核字节码重复打入 GUI 主 exe
     if len(sys.argv) >= 2 and sys.argv[1] == "--worker":
-        import engine_worker
+        import importlib
 
+        engine_worker = importlib.import_module("engine_worker")
         return engine_worker.main(sys.argv[2:])
 
     from PySide6.QtWidgets import QApplication

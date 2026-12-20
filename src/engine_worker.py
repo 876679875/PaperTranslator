@@ -18,15 +18,12 @@ from pathlib import Path
 
 EVENT_PREFIX = "@@PBT_EVENT@@"
 
-# 随包内置的 15 个常用中英文字体（约 104 MB）；翻译日/韩/繁体等其他语种时自动按需下载
+# 随包内置的 12 套核心科研中英文字体（约 51 MB，剔除霞鹜文楷与 GoNotoKurrent 节省 ~53 MB）；日/韩/繁等其他语种按需自动下载
 BUNDLED_CN_EN_FONTS: set[str] = {
-    "LXGWWenKaiGB-Regular.1.520.ttf",
     "SourceHanSerifCN-Bold.ttf",
     "SourceHanSerifCN-Regular.ttf",
     "SourceHanSansCN-Bold.ttf",
     "SourceHanSansCN-Regular.ttf",
-    "GoNotoKurrent-Regular.ttf",
-    "GoNotoKurrent-Bold.ttf",
     "NotoSans-Regular.ttf",
     "NotoSans-Bold.ttf",
     "NotoSans-Italic.ttf",
@@ -67,14 +64,20 @@ def normalize_babeldoc_lang(code: str) -> str:
 
 
 def _trim_cn_en_font_families() -> None:
-    """将中英文默认字体族收敛到 15 个常用中英字体，避免翻中英文时强行下载日/韩/繁字体。"""
+    """将中英文默认字体族收敛到 12 套内置科研中英字体，并将 fallback 重定向至内置字体，避免翻中英文时联网下载大字库。"""
     from babeldoc.assets import embedding_assets_metadata as meta
 
-    for family in (meta.CN_FONT_FAMILY, meta.EN_FONT_FAMILY):
+    fallback_map = (
+        (meta.CN_FONT_FAMILY, ["SourceHanSansCN-Regular.ttf", "SourceHanSansCN-Bold.ttf"]),
+        (meta.EN_FONT_FAMILY, ["NotoSans-Regular.ttf", "NotoSans-Bold.ttf"]),
+    )
+    for family, default_fallback in fallback_map:
         for group, font_list in family.items():
             filtered = [f for f in font_list if f in BUNDLED_CN_EN_FONTS]
             if filtered:
                 family[group] = filtered
+            elif group == "fallback":
+                family[group] = list(default_fallback)
 
 
 def _build_parser() -> argparse.ArgumentParser:
