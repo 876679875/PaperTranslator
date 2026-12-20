@@ -172,7 +172,7 @@ def get_default_data_dir() -> Path:
     return fallback
 
 
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.3"
 GITHUB_REPO = "876679875/PaperTranslator"
 # 仅在打包底层依赖（PySide6 / babeldoc / rapidocr / 预置模型缓存）变化时递增，用于区分轻量增量更新与完整安装包升级
 RUNTIME_REVISION = 2
@@ -653,6 +653,7 @@ class AppConfig:
     custom_prompt: str = ""
     bridge_enabled: bool = True
     bridge_port: int = 18890
+    minimize_to_tray: bool = True
     auto_check_update: bool = True
     github_mirror: str = ""
     skipped_update_version: str = ""
@@ -796,6 +797,7 @@ class AppConfig:
             custom_prompt=str(raw.get("custom_prompt", "")),
             bridge_enabled=bool(raw.get("bridge_enabled", True)),
             bridge_port=int(raw.get("bridge_port", 18890)),
+            minimize_to_tray=bool(raw.get("minimize_to_tray", True)),
             auto_check_update=bool(raw.get("auto_check_update", True)),
             github_mirror=str(raw.get("github_mirror", "")).strip(),
             skipped_update_version=str(raw.get("skipped_update_version", "")).strip(),

@@ -147,16 +147,16 @@ uv run pytest tests/ -k "not bridge_server and not mock_server" -v
 1. 同步更新 `src/config.py`（`APP_VERSION`）、`pyproject.toml`、`version_info.txt` 中的版本号，并在下方 `## 更新日志` 补写 `### vX.Y.Z` 条目（若底层依赖或内置模型变化，同步递增 `RUNTIME_REVISION`）。
 2. 提交推送至 `main` 后打标签推送：
    ```powershell
-   git tag -a v1.5.2 -m "PaperTranslator v1.5.2"
-   git push origin v1.5.2
+   git tag -a v1.5.3 -m "PaperTranslator v1.5.3"
+   git push origin v1.5.3
    ```
-3. GitHub Actions（`windows-latest`）会自动完成单测、重建 Zotero XPI、拉取离线 RapidOCR 模型与 15 套中英文字体、通过 Inno Setup 6 编译 `Setup.exe` 与 `Update.exe`、发布 GitHub Release、回写 `latest.json` 到 `main` 分支并刷新 jsDelivr 缓存。
+3. GitHub Actions（`windows-latest`）会自动完成单测、重建 Zotero XPI、拉取离线 RapidOCR 模型与 12 套中英文字体、通过 Inno Setup 6 编译 `Setup.exe` 与 `Update.exe`、发布 GitHub Release、回写 `latest.json` 到 `main` 分支并刷新 jsDelivr 缓存。
 
 #### 方式二：本地打包
 安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（`winget install JRSoftware.InnoSetup`）后运行：
 
 ```powershell
-uv run python build_release.py --version 1.5.2 --update-manifest
+uv run python build_release.py --version 1.5.3 --update-manifest
 ```
 
 若仅需生成本地免安装压缩包，可追加 `--portable-zip` 参数。
@@ -164,6 +164,21 @@ uv run python build_release.py --version 1.5.2 --update-manifest
 ---
 
 ## 更新日志
+
+### v1.5.3
+
+- **新增系统托盘常驻与最小化到托盘**：
+  - 点击主窗口关闭按钮时默认隐藏到右下角系统托盘，保持后台批量翻译与 Zotero 插件本地桥接持续运行；单击或双击托盘图标恢复主界面，右键菜单支持打开主界面、检查更新与彻底退出。
+  - 在「4. 模型接口与设置」中新增关闭行为开关，可自由选择关闭窗口时最小化到托盘或直接退出。
+- **修复「5. 翻译历史」按钮点击误报并新增「打开原文」**：
+  - 修复选中历史记录后点击「打开译文」「打开所在目录」「重新加入队列」「删除选中」错误提示“请先选中一条历史记录”的问题。
+  - 工具栏新增独立的「打开原文」按钮，方便直接对照原版 PDF。
+- **大幅改进参考文献与页眉跳过识别**：
+  - 新增基于 PDF 版面坐标预扫描的参考文献与重复页眉/页脚识别机制，精准跳过数字点号格式（如 `1. Author A, ...`）、双栏跨页续段、无年份专利/标准文献以及无年份卷期页眉（如 `Roiser et al. 335`、`336 International J of Engine Research 25(2)`），同时不误伤正文与 `References` 标题本身。
+- **修复 Mendeley 标题自动还原失效**：
+  - 修复 `v1.5.2` 打包瘦身误排除主程序 `PyMuPDF` 依赖导致 Mendeley UUID 文件名无法提取真实论文标题的回归问题，并增强对 32 位无横线十六进制文件名的识别。
+- **修复数字输入框增减箭头图标缺失**：
+  - 为并发 QPS、单次请求超时与桥接端口的 `QSpinBox` 补全清晰抗锯齿上下箭头按钮与悬停/禁用态样式。
 
 ### v1.5.2
 

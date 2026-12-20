@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 EVENT_PREFIX = "@@PBT_EVENT@@"
@@ -209,23 +210,23 @@ def _classify_fatal_api_error(exc: Exception) -> str | None:
 _DOI_URL_RE = re.compile(r"(?:https?://doi\.org/|doi\s*[:：]\s*10\.|10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", re.IGNORECASE)
 _YEAR_RE = re.compile(r"\b(?:19\d{2}|20[0-2]\d)\b")
 _JOURNAL_VOL_PAGE_RE = re.compile(r"\b(?:19\d{2}|20[0-2]\d)\s*;\s*\d+(?:\s*\([^)]+\))?\s*:\s*\d+")
+_AUTHOR_NAME_INITIAL_PART = (
+    r"(?:[A-Z][A-Za-zÀ-ÿ'\-]{1,24}(?:,\s*[A-Z]\.|\s+[A-Z](?:[A-Z]|-[A-Z]){0,2}[,.])"
+    r"|[A-Z]\.\s*(?:[A-Z]\.\s*)?[A-Z][A-Za-zÀ-ÿ'\-]{1,24}[,.])"
+)
 _REF_ENTRY_START_RE = re.compile(
-    r"(?:^|[\s.;])(?:\[\d{1,3}\]|\{\s*v\s*\d+\s*\})\s*"
-    r"(?:[A-Z][A-Za-zÀ-ÿ'\-]+(?:,\s*[A-Z]\.|\s+[A-Z](?:[A-Z]|-[A-Z]){0,2}[,.])"
-    r"|[A-Z]\.\s*(?:[A-Z]\.\s*)?[A-Z][A-Za-zÀ-ÿ'\-]+[,.])"
+    r"(?:^|[\s.;])(?:\[\d{1,3}\]|\{\s*v\s*\d+\s*\}|\d{1,3}\.)\s*" + _AUTHOR_NAME_INITIAL_PART
 )
 _REF_SINGLE_HEAD_RE = re.compile(
-    r"^\s*(?:(?:\[\d{1,3}\]|\{\s*v\s*\d+\s*\})\s*)?"
-    r"(?:[A-Z][A-Za-zÀ-ÿ'\-]+(?:,\s*[A-Z]\.|\s+[A-Z](?:[A-Z]|-[A-Z]){0,2}[,.])"
-    r"|[A-Z]\.\s*(?:[A-Z]\.\s*)?[A-Z][A-Za-zÀ-ÿ'\-]+[,.])"
+    r"^\s*(?:(?:\[\d{1,3}\]|\{\s*v\s*\d+\s*\}|\d{1,3}\.)\s*)?" + _AUTHOR_NAME_INITIAL_PART
 )
 _AUTHOR_YEAR_ENTRY_RE = re.compile(
     r"(?:^|\n|[.;]\s*)[A-Z][A-Za-zÀ-ÿ'\-]+,\s*[A-Z]\..{0,140}?\((?:19\d{2}|20[0-2]\d)[a-z]?\)"
 )
 _REF_SIGNAL_RE = re.compile(
     r"(?:https?://|doi\s*[:：]|\bpp?\.\s*\d|\bvol\.\s*\d|\bproc\.|\bproceedings\s+of\b|\btrans\.|\bint\.?\s*j\.?\b|"
-    r"\bet\s+al\.|\bsae\s+technical\s+paper|\bifac\b|\bieee\b|\belsevier\b|\bcongress\b|"
-    r"\b(?:19\d{2}|20[0-2]\d)\s*;\s*\d+(?:\s*\([^)]+\))?\s*:\s*\d+)",
+    r"\bet\s+al\.|\bsae\s+technical\s+paper|\bifac\b|\bieee\b|\belsevier\b|\bspringer\b|\bpatent\b|\bcongress\b|"
+    r"\bsymposium\b|\bcolloquium\b|\b(?:19\d{2}|20[0-2]\d)\s*;\s*\d+(?:\s*\([^)]+\))?\s*:\s*\d+)",
     re.IGNORECASE,
 )
 _BODY_PROSE_HEAD_RE = re.compile(
@@ -237,39 +238,232 @@ _RUNNING_JOURNAL_YEAR_PAGES_RE = re.compile(
     r"^(?:[A-Za-zÀ-ÿ0-9&.,'/\-\s]{2,110})\b\d{1,4}\s*\((?:19\d{2}|20[0-2]\d)\)\s*"
     r"(?:\d+(?:\s*[-–—]\s*\d+)?|\{\s*v\s*\d+\s*\})\s*$"
 )
+_RUNNING_JOURNAL_VOL_ISSUE_RE = re.compile(
+    r"^(?:\d{1,5}\s+)?[A-Z][A-Za-zÀ-ÿ&.,'/\-\s]{4,90}\b\d{1,4}\s*\(\d{1,3}(?:[-–—]\d{1,3})?\)(?:\s+\d{1,5})?\s*$"
+)
 _RUNNING_JOURNAL_VOL_PP_RE = re.compile(
     r"\bVol\.?\s*\d+\b.*(?:\b(?:Iss|No)\.?\s*\d+\b|\bpp?\.?\s*\d+)",
     re.IGNORECASE,
 )
 _RUNNING_AUTHOR_HEADER_RE = re.compile(
-    r"^\s*(?:[A-Z]\.\s*){1,3}[A-Z][A-Za-zÀ-ÿ'\-]+(?:\s+et\s+al\.|\s+(?:and|&)\s+(?:[A-Z]\.\s*){1,3}[A-Z][A-Za-zÀ-ÿ'\-]+)\s*$"
+    r"^\s*(?:\d{1,5}\s+)?"
+    r"(?:(?:[A-Z]\.\s*){0,3}[A-Z][A-Za-zÀ-ÿ'\-]{1,28}"
+    r"(?:\s+et\s+al\.|\s+(?:and|&)\s+(?:[A-Z]\.\s*){0,3}[A-Z][A-Za-zÀ-ÿ'\-]{1,28}))"
+    r"(?:\s+\d{1,5})?\s*$"
 )
 _REF_MULTI_AUTHOR_HEAD_RE = re.compile(
-    r"^\s*(?:\[\d{1,3}\]|\{\s*v\s*\d+\s*\})\s*"
+    r"^\s*(?:\[\d{1,3}\]|\{\s*v\s*\d+\s*\}|\d{1,3}\.)\s*"
     r"(?:[A-Z][A-Za-zÀ-ÿ'\-]+\s+[A-Z](?:[A-Z]|-[A-Z]){0,2},\s*){2,}"
 )
+_REF_SECTION_HEADING_RE = re.compile(
+    r"^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:references|bibliography|literature\s+cited|works\s+cited|参考文献)\s*[:：]?\s*$",
+    re.IGNORECASE,
+)
+_POST_REF_SECTION_HEADING_RE = re.compile(
+    r"^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:appendix(?:\s+[A-Z0-9]+)?|appendices|supplementary(?:\s+\w+){0,2}|"
+    r"supporting\s+information|author\s+biograph(?:y|ies)|biographies|vitae|nomenclature|附录)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_ref_fingerprint(text: str) -> str:
+    """去除占位符、断词连字符、空白、标点并折叠变音符，用于跨栏/断行参考文献精准指纹比对。"""
+    if not text:
+        return ""
+    cleaned = _PLACEHOLDER_TOKEN_RE.sub("", text)
+    cleaned = cleaned.replace("\u00ad", "").replace("\ufffd", "").replace("ß", "ss")
+    decomposed = unicodedata.normalize("NFKD", cleaned)
+    chars = [ch.lower() for ch in decomposed if ch.isalnum()]
+    return "".join(chars)
+
+
+def _normalize_running_header_template(text: str) -> str:
+    """将页眉/页脚文本去掉页码数字并归一化，用于跨页重复页眉自动识别。"""
+    if not text:
+        return ""
+    cleaned = _PLACEHOLDER_TOKEN_RE.sub("", text)
+    cleaned = re.sub(r"\b\d{1,5}\b", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
+    return cleaned
+
+
+class _PdfReferenceIndex:
+    """基于 PyMuPDF 坐标感知预扫描的参考文献区指纹库与重复页眉模板集。"""
+
+    def __init__(self, ref_blob: str = "", repeated_headers: set[str] | None = None) -> None:
+        self.ref_blob = ref_blob
+        self.repeated_headers: set[str] = repeated_headers or set()
+
+    def matches_header(self, text: str) -> bool:
+        if not self.repeated_headers:
+            return False
+        raw = (text or "").strip()
+        if not raw or raw.count("\n") > 1:
+            return False
+        single_line = " ".join(raw.splitlines()).strip()
+        if len(single_line) < 4 or len(single_line) > 180:
+            return False
+        tmpl = _normalize_running_header_template(single_line)
+        return len(tmpl) >= 6 and tmpl in self.repeated_headers
+
+    def matches_reference(self, text: str) -> bool:
+        if not self.ref_blob:
+            return False
+        raw = (text or "").strip()
+        # 保留 References / Bibliography 标题本身，让其正常译为「参考文献」
+        if _REF_SECTION_HEADING_RE.match(raw):
+            return False
+        norm = _normalize_ref_fingerprint(raw)
+        if len(norm) < 18:
+            return False
+        if len(norm) <= 45:
+            return norm in self.ref_blob
+
+        win = 22
+        step = max(14, (len(norm) - win) // 35)
+        positions = list(range(0, len(norm) - win + 1, step))
+        if positions[-1] != len(norm) - win:
+            positions.append(len(norm) - win)
+        hits = sum(1 for pos in positions if norm[pos : pos + win] in self.ref_blob)
+        return (hits / len(positions)) >= 0.65
+
+
+_ACTIVE_REF_INDEX: _PdfReferenceIndex = _PdfReferenceIndex()
+
+
+def _set_active_reference_index(index: _PdfReferenceIndex | None) -> None:
+    global _ACTIVE_REF_INDEX
+    _ACTIVE_REF_INDEX = index or _PdfReferenceIndex()
+
+
+def _build_pdf_reference_index(pdf_path: Path) -> _PdfReferenceIndex:
+    """使用 PyMuPDF 坐标感知地预扫描 PDF 的参考文献区（精确适配双栏）与跨页重复页眉。"""
+    try:
+        import pymupdf
+    except Exception:
+        return _PdfReferenceIndex()
+
+    ref_chunks: list[str] = []
+    header_page_counts: dict[str, set[int]] = {}
+
+    try:
+        with pymupdf.open(str(pdf_path)) as doc:
+            page_count = len(doc)
+            if page_count <= 0:
+                return _PdfReferenceIndex()
+
+            in_references = False
+            stopped_after_refs = False
+            # 论文 >= 4 页时跳过第 1 页搜索 References 标题，避免目录页误触发
+            min_ref_page = 1 if page_count >= 4 else 0
+
+            for pno in range(page_count):
+                page = doc[pno]
+                w = float(page.rect.width or 1.0)
+                h = float(page.rect.height or 1.0)
+                raw_blocks = page.get_text("blocks") or []
+
+                body_blocks: list[tuple[float, float, float, float, str]] = []
+                for blk in raw_blocks:
+                    if len(blk) < 7 or blk[6] != 0:
+                        continue
+                    x0, y0, x1, y1 = float(blk[0]), float(blk[1]), float(blk[2]), float(blk[3])
+                    txt = str(blk[4] or "").strip()
+                    if not txt:
+                        continue
+
+                    # 收集页面极顶/极底的单行页眉/页脚模板（需在 >= 2 页出现才生效）
+                    if (y1 <= h * 0.085 or y0 >= h * 0.915) and len(txt) <= 160 and txt.count("\n") <= 1:
+                        single_line = " ".join(txt.splitlines()).strip()
+                        tmpl = _normalize_running_header_template(single_line)
+                        if len(tmpl) >= 6:
+                            header_page_counts.setdefault(tmpl, set()).add(pno)
+                        continue
+
+                    body_blocks.append((x0, y0, x1, y1, txt))
+
+                if stopped_after_refs or not body_blocks:
+                    continue
+
+                # 双栏感知排序：若左右半区均有窄块，按左栏上->下、右栏上->下排列，通栏块插在前面
+                left_cnt = sum(1 for x0, _y0, x1, _y1, _t in body_blocks if x1 <= w * 0.55)
+                right_cnt = sum(1 for x0, _y0, x1, _y1, _t in body_blocks if x0 >= w * 0.45)
+                is_two_col = left_cnt >= 2 and right_cnt >= 2
+
+                def _reading_key(item: tuple[float, float, float, float, str]) -> tuple[int, float, float]:
+                    x0, y0, x1, _y1, _t = item
+                    if not is_two_col:
+                        return (0, y0, x0)
+                    # 通栏宽块按上/下位置归位
+                    if x0 < w * 0.35 and x1 > w * 0.65:
+                        return (0 if y0 < h * 0.45 else 3, y0, x0)
+                    col = 1 if (x0 + x1) * 0.5 < w * 0.5 else 2
+                    return (col, y0, x0)
+
+                ordered_blocks = sorted(body_blocks, key=_reading_key)
+
+                for _x0, _y0, _x1, _y1, txt in ordered_blocks:
+                    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+                    if not lines:
+                        continue
+
+                    if not in_references:
+                        if pno < min_ref_page:
+                            continue
+                        # 检查整个块或首行是否为 References 标题（处理标题与第 1 条引文粘在同块的情况）
+                        heading_idx = next(
+                            (i for i, ln in enumerate(lines[:3]) if _REF_SECTION_HEADING_RE.match(ln)),
+                            None,
+                        )
+                        if heading_idx is not None:
+                            in_references = True
+                            trailing = "\n".join(lines[heading_idx + 1 :]).strip()
+                            if trailing:
+                                ref_chunks.append(trailing)
+                        continue
+
+                    # 已处于参考文献区：若遇到 Appendix / Author biography 等后续章节则立即停止
+                    if len(lines[0]) <= 60 and _POST_REF_SECTION_HEADING_RE.match(lines[0]):
+                        stopped_after_refs = True
+                        break
+                    ref_chunks.append(txt)
+    except Exception:
+        return _PdfReferenceIndex()
+
+    ref_blob = _normalize_ref_fingerprint("\n".join(ref_chunks))
+    repeated_headers = {tmpl for tmpl, pages in header_page_counts.items() if len(pages) >= 2}
+    return _PdfReferenceIndex(ref_blob=ref_blob, repeated_headers=repeated_headers)
 
 
 def _looks_like_running_header(text: str) -> bool:
-    """高置信度识别英文期刊页眉/页脚（如 Fuel 235 (2019) 1172–1183、P. Yi et al.、IET Vol. 14 Iss. 20）。"""
+    """高置信度识别英文期刊页眉/页脚（含重复页眉模板、Roiser et al. 335、336 International J of Engine Research 25(2) 等）。"""
     raw = (text or "").strip()
-    if len(raw) < 6 or len(raw) > 180 or "\n" in raw:
+    if not raw or raw.count("\n") > 1:
         return False
-    if _BODY_PROSE_HEAD_RE.match(raw):
+    single_line = " ".join(raw.splitlines()).strip()
+    if len(single_line) < 6 or len(single_line) > 180:
         return False
-    if _RUNNING_AUTHOR_HEADER_RE.match(raw):
+    if _BODY_PROSE_HEAD_RE.match(single_line):
+        return False
+    if _ACTIVE_REF_INDEX.matches_header(single_line):
         return True
-    if _RUNNING_JOURNAL_YEAR_PAGES_RE.match(raw):
+    if _RUNNING_AUTHOR_HEADER_RE.match(single_line):
         return True
-    if _RUNNING_JOURNAL_VOL_PP_RE.search(raw) and len(raw) <= 150:
+    if _RUNNING_JOURNAL_YEAR_PAGES_RE.match(single_line):
+        return True
+    if _RUNNING_JOURNAL_VOL_ISSUE_RE.match(single_line) and len(single_line) <= 140:
+        return True
+    if _RUNNING_JOURNAL_VOL_PP_RE.search(single_line) and len(single_line) <= 150:
         return True
     return False
 
 
 def _looks_like_reference_block(text: str) -> bool:
-    """高置信度识别英文参考文献或期刊页眉/页脚，避免误伤包含 [1, 2] 引用的正常正文。"""
+    """高置信度识别英文参考文献或期刊页眉/页脚（优先匹配 PDF 坐标预扫描指纹库，再走规则兜底）。"""
     raw = (text or "").strip()
     if _looks_like_running_header(raw):
+        return True
+    if _ACTIVE_REF_INDEX.matches_reference(raw):
         return True
     if len(raw) < 35:
         return False
@@ -291,8 +485,8 @@ def _looks_like_reference_block(text: str) -> bool:
     year_hits = len(_YEAR_RE.findall(raw))
     signal_hits = len(_REF_SIGNAL_RE.findall(raw))
 
-    # 多条合并参考文献块（支持单空格/句号直连的 Elsevier、IEEE、IET 编号引文）
-    if entry_hits >= 2 and (year_hits >= 2 or signal_hits >= 2):
+    # 多条合并参考文献块（支持 [1]、{v1} 与 1. 数字点号格式的 Elsevier / SAGE / Springer / IEEE 引文）
+    if entry_hits >= 2 and (year_hits >= 2 or signal_hits >= 2 or jvp_hits >= 1):
         return True
 
     # 无编号作者-年份制参考文献列表（如 APA / Springer 整栏合并）
@@ -302,18 +496,18 @@ def _looks_like_reference_block(text: str) -> bool:
     if _BODY_PROSE_HEAD_RE.match(raw):
         return False
 
-    # 被拆成单行的多作者编号引文开头（如 [1] Yang B, Wei X, Xi C, ...）
+    # 被拆成单行的多作者编号引文开头（如 [1] Yang B, Wei X, Xi C, ... 或 1. Klell M, ...）
     if len(raw) <= 300 and _REF_MULTI_AUTHOR_HEAD_RE.match(raw):
         return True
 
-    # 含编号引文起始 + 年份/期刊卷页/DOI 特征（覆盖跨块拆分的 Elsevier / IEEE / IET 参考文献）
+    # 含编号引文起始 + 年份/期刊卷页/DOI 特征（覆盖跨块拆分的参考文献）
     if entry_hits >= 1 and (
         doi_hits >= 1
         or jvp_hits >= 1
         or "doi.org/" in low
         or "partnerid=" in low
-        or (year_hits >= 1 and signal_hits >= 1 and len(raw) <= 800)
-        or (year_hits >= 1 and len(raw) <= 600)
+        or (year_hits >= 1 and signal_hits >= 1 and len(raw) <= 1200)
+        or (year_hits >= 1 and len(raw) <= 700)
     ):
         return True
 
@@ -1760,6 +1954,20 @@ async def _run(argv: list[str] | None = None) -> int:
             }
         )
 
+    # 预扫描 PDF 坐标以精准识别双栏/单栏参考文献区域与跨页重复页眉（零额外 API 费用）
+    if skip_references:
+        ref_index = _build_pdf_reference_index(effective_input)
+        _set_active_reference_index(ref_index)
+        if ref_index.ref_blob:
+            _emit(
+                {
+                    "type": "info",
+                    "message": "[提示] 已定位文档参考文献区与重复页眉，翻译时将自动跳过并保留原文...",
+                }
+            )
+    else:
+        _set_active_reference_index(None)
+
     translation_config = TranslationConfig(
         translator=translator,
         input_file=str(effective_input),
@@ -1862,6 +2070,7 @@ async def _run(argv: list[str] | None = None) -> int:
         _emit({"type": "error", "error": fatal_err or str(exc)})
         return 1
     finally:
+        _set_active_reference_index(None)
         if ocr_temp_dir is not None:
             try:
                 ocr_temp_dir.cleanup()

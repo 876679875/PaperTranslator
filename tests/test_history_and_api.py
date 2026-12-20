@@ -198,16 +198,24 @@ def test_gui_api_key_badge_reasoning_and_history_tab(tmp_path: Path, monkeypatch
         assert "✓ 已配 Key" in win.combo_profile.itemText(ds_idx)
         assert win.config.active_profile().api_key == orig_key
 
-        # 3. 思考强度与超时控件在保存后落盘至临时配置
+        # 3. 思考强度、超时与系统托盘控件在保存后落盘至临时配置
         r_idx = win.combo_reasoning_effort.findData("none")
         win.combo_reasoning_effort.setCurrentIndex(r_idx)
         win.spin_timeout.setValue(135)
+        assert win.chk_minimize_to_tray.isChecked() is True
+        win.chk_minimize_to_tray.setChecked(False)
         saved = win._save_ui_to_config()
         assert saved.active_profile().reasoning_effort == "none"
         assert saved.active_profile().timeout == 135
+        assert saved.minimize_to_tray is False
         assert (tmp_path / "config.json").is_file()
 
-        # 4. 任务完成后自动写入翻译历史并支持按 ID 查询与重入队列
+        # QSpinBox 上下箭头样式与缓存图标文件已生成
+        assert "QSpinBox::up-arrow" in win.styleSheet()
+        assert (tmp_path / "ui_cache" / "spin_up_v1.png").is_file()
+        assert (tmp_path / "ui_cache" / "spin_down_v1.png").is_file()
+
+        # 4. 任务完成后自动写入翻译历史并支持工具栏按钮真实点击（防止 clicked(bool) 误传）
         src_pdf = tmp_path / "hist_sample.pdf"
         dual_pdf = tmp_path / "hist_sample.dual.pdf"
         src_pdf.write_bytes(b"%PDF-1.4")
@@ -227,11 +235,28 @@ def test_gui_api_key_badge_reasoning_and_history_tab(tmp_path: Path, monkeypatch
         assert win.history_table.item(0, 1).text() == "Sample Paper"
         assert win.history_table.item(0, 4).text() == "已完成"
 
-        # 选中历史记录并点击重新加入队列
+        opened_paths: list[Path] = []
+        popups: list[str] = []
+        monkeypatch.setattr(mw, "open_path_in_os", lambda p: opened_paths.append(Path(p)))
+        monkeypatch.setattr(mw.QMessageBox, "information", lambda *a, **kw: popups.append("info"))
+        monkeypatch.setattr(mw.QMessageBox, "warning", lambda *a, **kw: popups.append("warn"))
+
+        # 选中第 0 行后依次真实触发各按钮 .click()
         win.history_table.selectRow(0)
+        win.btn_hist_open.click()
+        win.btn_hist_open_src.click()
+        win.btn_hist_dir.click()
+        assert opened_paths == [dual_pdf, src_pdf, dual_pdf.parent]
+        assert popups == []
+
         before_q = len(win.tasks)
-        win._on_history_requeue()
+        win.btn_hist_requeue.click()
         assert len(win.tasks) == before_q + 1
+
+        win.history_table.selectRow(0)
+        before_rows = win.history_table.rowCount()
+        win.btn_hist_del.click()
+        assert win.history_table.rowCount() == before_rows - 1
     finally:
         win.close()
 
@@ -255,4 +280,132 @@ def test_trim_cn_en_font_families_uses_only_bundled_fonts() -> None:
         for group, fonts in family.items():
             assert fonts, f"{group} 字体组不应为空"
             assert set(fonts).issubset(ew.BUNDLED_CN_EN_FONTS), f"{group} 包含未内置字体：{fonts}"
+
+
+def test_pdf_reference_and_running_header_index_skips_sage_layout(tmp_path: Path) -> None:
+    import fitz
+
+    pdf_path = tmp_path / "sage_dual_col_refs.pdf"
+    doc = fitz.open()
+
+    # 第 1 页：正文 + Funding + 页眉
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_text((36, 36), "Roiser et al. 335", fontsize=9)
+    p1.insert_textbox(
+        fitz.Rect(36, 80, 280, 300),
+        "Hydrogen internal combustion engines exhibit near-zero carbon emissions under lean operation.",
+        fontsize=10,
+    )
+    p1.insert_textbox(
+        fitz.Rect(310, 80, 560, 260),
+        "Funding\nThe authors received financial support from the Austrian research promotion agency.",
+        fontsize=10,
+    )
+
+    # 第 2 页：双栏（左栏正文 + 右栏中下部 References + 数字点号参考文献）
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_text((36, 36), "336 International J of Engine Research 25(2)", fontsize=9)
+    p2.insert_textbox(
+        fitz.Rect(36, 80, 280, 300),
+        "Conclusions\nTransient tests confirmed low NOx emissions after the SCR catalyst reached light-off.",
+        fontsize=10,
+    )
+    p2.insert_text((310, 340), "References", fontsize=11)
+    p2.insert_textbox(
+        fitz.Rect(310, 360, 560, 760),
+        (
+            "1. Klell M, Eichlseder H and Trattner A. Hydrogen in automotive engineering. "
+            "1st ed. Wiesbaden: Springer Vieweg, 2023.\n"
+            "2. Seboldt D, Lejsek D, Kopp C, et al. Heavy-duty hydrogen engines. "
+            "SAE technical paper 2021-01-0525, 2021.\n"
+            "3. Sommermann A, Schloz M and Kufferath A. Hydrogen combustion system development. "
+            "MTZ Worldw 2021; 82: 18-24."
+        ),
+        fontsize=9,
+    )
+
+    # 第 3 页：延续参考文献（含跨栏残句与无年份专利条目）+ 偶数/奇数页眉
+    p3 = doc.new_page(width=595, height=842)
+    p3.insert_text((36, 36), "Roiser et al. 337", fontsize=9)
+    p3.insert_textbox(
+        fitz.Rect(36, 80, 280, 400),
+        (
+            "10. Alastair L. Selective catalytic reduction of NOx emissions in lean-burn engines. "
+            "Int J Engine Res 2022; 23(4): 512-520."
+        ),
+        fontsize=9,
+    )
+    p3.insert_textbox(
+        fitz.Rect(310, 80, 560, 480),
+        (
+            "ed. Wiesbaden: Springer Vieweg, 2023.\n"
+            "11. Alastair L. Exhaust gas aftertreatment fundamentals.\n"
+            "14. Kühberger G and W H. Patent A 50650, AUT.\n"
+            "15. Schutting E, Eichlseder H and Roiser S. Emission behaviour of hydrogen engines."
+        ),
+        fontsize=9,
+    )
+    doc.save(pdf_path)
+    doc.close()
+
+    ref_idx = ew._build_pdf_reference_index(pdf_path)
+    assert ref_idx is not None
+    ew._set_active_reference_index(ref_idx)
+    try:
+        # 1. 重复页眉与无年份期刊页眉均被精准跳过（含页码与标题间带单个换行符的 PDF 提取形态）
+        assert ew._looks_like_running_header("Roiser et al. 335")
+        assert ew._looks_like_running_header("Roiser et al.\n335")
+        assert ew._looks_like_running_header("Roiser et al. 337")
+        assert ew._looks_like_running_header("336 International J of Engine Research 25(2)")
+        assert ew._looks_like_running_header("336\nInternational J of Engine Research 25(2)")
+
+        # 2. 参考文献区域内各类块（数字点号、跨栏残句、无年份专利、带公式占位符）均被跳过
+        assert ew._looks_like_reference_block(
+            "1. Klell M, Eichlseder H and Trattner A. Hydrogen in automotive engineering. 1st ed. Wiesbaden: Springer Vieweg, 2023."
+        )
+        assert ew._looks_like_reference_block(
+            "ed. Wiesbaden: Springer Vieweg, 2023.\n11. Alastair L. Exhaust gas aftertreatment fundamentals.\n14. Kühberger G and W H. Patent A 50650, AUT."
+        )
+        assert ew._looks_like_reference_block(
+            "14. Kuhberger G and W H. Patent A {v1}, AUT.\n15. Schutting E, Eichlseder H and Roiser S. Emission behaviour of hydrogen engines."
+        )
+
+        # 3. 正文、Funding 及 References 标题本身不得被误杀
+        assert not ew._looks_like_reference_block("References")
+        assert not ew._looks_like_reference_block(
+            "Hydrogen internal combustion engines exhibit near-zero carbon emissions under lean operation."
+        )
+        assert not ew._looks_like_reference_block(
+            "The authors received financial support from the Austrian research promotion agency."
+        )
+    finally:
+        ew._set_active_reference_index(None)
+
+
+def test_mendeley_uuid_title_extraction_and_gui_keeps_pymupdf(tmp_path: Path) -> None:
+    import fitz
+    import library_scanner as ls
+
+    # 防止未来瘦身再次误删 PyMuPDF 导致打包版 Mendeley 标题自动还原失效
+    assert "pymupdf" not in build_release.GUI_ONLY_EXCLUDES
+    assert "fitz" not in build_release.GUI_ONLY_EXCLUDES
+
+    # 1. 带连字符的标准 UUID 文件名 -> 从 PDF 首页大字号标题提取真实论文名
+    uuid_pdf = tmp_path / "f3c2c0e2-8b91-4f5a-9b22-1a2b3c4d5e6f.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "Emission behaviour of hydrogen engines", fontsize=18)
+    page.insert_text((72, 140), "Stefan Roiser, Helmut Eichlseder", fontsize=11)
+    doc.save(uuid_pdf)
+    doc.close()
+    assert ls.extract_pdf_display_title(uuid_pdf) == "Emission behaviour of hydrogen engines"
+
+    # 2. 32 位无连字符十六进制文件名 -> 从 PDF 元数据标题提取真实论文名
+    hex_pdf = tmp_path / "0123456789abcdef0123456789abcdef.pdf"
+    doc2 = fitz.open()
+    doc2.new_page()
+    doc2.set_metadata({"title": "Transient Hydrogen Combustion Control"})
+    doc2.save(hex_pdf)
+    doc2.close()
+    assert ls.extract_pdf_display_title(hex_pdf) == "Transient Hydrogen Combustion Control"
 

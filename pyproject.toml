@@ -1,6 +1,6 @@
 [project]
 name = "paper-bilingual-translator"
-version = "1.5.2"
+version = "1.5.3"
 description = "科研论文双语翻译桌面工具（直连 babeldoc，兼容 Zotero 7-10 / Mendeley，支持应用内增量自动更新）"
 license = { text = "AGPL-3.0-or-later" }
 requires-python = ">=3.12,<3.14"

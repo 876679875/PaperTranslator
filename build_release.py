@@ -84,8 +84,6 @@ GUI_ONLY_EXCLUDES = [
     "skimage",
     "onnx",
     "onnxruntime",
-    "pymupdf",
-    "fitz",
     "openai",
     "httpx",
     "httpcore",
@@ -381,6 +379,8 @@ gui_hidden = [
     "library_scanner",
     "bridge_server",
     "updater",
+    "fitz",
+    "pymupdf",
 ]
 
 worker_hidden = (

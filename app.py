@@ -52,6 +52,7 @@ def main() -> int:
     _set_windows_app_id()
     app = QApplication(sys.argv)
     app.setApplicationName("科研论文双语翻译工具")
+    app.setQuitOnLastWindowClosed(False)
     apply_light_theme(app)
     icon = _load_app_icon()
     if not icon.isNull():

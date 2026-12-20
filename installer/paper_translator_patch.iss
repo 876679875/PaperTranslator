@@ -2,7 +2,7 @@
 ; 与完整包一致使用管理员权限，自动定位已安装的 PaperTranslator 目录并同时覆盖主程序与翻译子进程。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.2"
+  #define MyAppVersion "1.5.3"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\科研论文双语翻译工具"

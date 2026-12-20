@@ -10,21 +10,26 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QPoint, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
+    QAction,
     QColor,
     QDesktopServices,
     QDragEnterEvent,
     QDropEvent,
     QIcon,
     QKeyEvent,
+    QPainter,
     QPalette,
+    QPixmap,
+    QPolygon,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -53,6 +58,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QStatusBar,
+    QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -76,6 +82,7 @@ from config import (
     detect_zotero_data_dir_with_reason,
     fetch_openai_models,
     get_default_config_path,
+    get_default_data_dir,
     load_config,
     normalize_reasoning_effort,
     sanitize_error_text,
@@ -687,6 +694,46 @@ def apply_light_theme(app: QApplication) -> None:
     app.setPalette(palette)
 
 
+def _ensure_spin_arrow_icons() -> tuple[str, str, str, str]:
+    """生成 QSpinBox 上下箭头透明 PNG 图标（正常/禁用态），避免 Qt 样式表下箭头消失且不依赖 QtSvg。"""
+    specs = (
+        ("spin_up_v1.png", True, "#374151"),
+        ("spin_down_v1.png", False, "#374151"),
+        ("spin_up_disabled_v1.png", True, "#9ca3af"),
+        ("spin_down_disabled_v1.png", False, "#9ca3af"),
+    )
+    cache_dirs = (
+        get_default_data_dir() / "ui_cache",
+        Path(tempfile.gettempdir()) / "paper_translator_ui_cache",
+    )
+    for cache_dir in cache_dirs:
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            paths: list[str] = []
+            for filename, is_up, color_hex in specs:
+                out_path = cache_dir / filename
+                if not out_path.is_file() or out_path.stat().st_size == 0:
+                    pm = QPixmap(16, 16)
+                    pm.fill(Qt.GlobalColor.transparent)
+                    painter = QPainter(pm)
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(color_hex))
+                    if is_up:
+                        poly = QPolygon([QPoint(8, 4), QPoint(13, 11), QPoint(3, 11)])
+                    else:
+                        poly = QPolygon([QPoint(3, 5), QPoint(13, 5), QPoint(8, 12)])
+                    painter.drawPolygon(poly)
+                    painter.end()
+                    if not pm.save(str(out_path), "PNG"):
+                        raise OSError(f"无法写入图标文件: {out_path}")
+                paths.append(out_path.as_posix())
+            return paths[0], paths[1], paths[2], paths[3]
+        except OSError:
+            continue
+    return "", "", "", ""
+
+
 def open_path_in_os(path: Path) -> None:
     """使用系统默认程序打开文件或目录。"""
     if not path.exists():
@@ -744,6 +791,9 @@ class MainWindow(QMainWindow):
         self.bridge_store = BridgeJobStore()
         self.bridge_server: LocalBridgeServer | None = None
         self._shutting_down = False
+        self._force_quit = False
+        self._tray_hint_shown = False
+        self._tray: QSystemTrayIcon | None = None
         self._update_worker: _UpdateCheckWorker | None = None
         self._update_check_silent = False
         self._update_dialog_open = False
@@ -754,6 +804,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._load_config_to_ui()
+        self._setup_tray()
         self._refresh_glossary_list()
         self._refresh_history_table()
         self._start_bridge_if_enabled()
@@ -794,6 +845,28 @@ class MainWindow(QMainWindow):
         self.status_bar.addWidget(self.engine_status_label)
         self.bridge_status_label = QLabel("Zotero 桥接：未启动")
         self.status_bar.addPermanentWidget(self.bridge_status_label)
+
+        up_icon, down_icon, up_dis_icon, down_dis_icon = _ensure_spin_arrow_icons()
+        spin_arrow_qss = ""
+        if up_icon and down_icon:
+            spin_arrow_qss = f"""
+            QSpinBox::up-arrow {{
+                image: url("{up_icon}");
+                width: 10px;
+                height: 10px;
+            }}
+            QSpinBox::down-arrow {{
+                image: url("{down_icon}");
+                width: 10px;
+                height: 10px;
+            }}
+            QSpinBox::up-arrow:disabled {{
+                image: url("{up_dis_icon}");
+            }}
+            QSpinBox::down-arrow:disabled {{
+                image: url("{down_dis_icon}");
+            }}
+            """
 
         self.setStyleSheet(
             """
@@ -853,7 +926,7 @@ class MainWindow(QMainWindow):
             QCheckBox:disabled, QLabel:disabled {
                 color: #8c959f;
             }
-            QLineEdit, QComboBox, QSpinBox {
+            QLineEdit, QComboBox {
                 background-color: #ffffff;
                 color: #1f2328;
                 border: 1px solid #c8d1da;
@@ -862,11 +935,50 @@ class MainWindow(QMainWindow):
                 selection-background-color: #1f6feb;
                 selection-color: #ffffff;
             }
+            QSpinBox {
+                background-color: #ffffff;
+                color: #1f2328;
+                border: 1px solid #c8d1da;
+                border-radius: 4px;
+                padding: 4px 24px 4px 8px;
+                min-height: 22px;
+                selection-background-color: #1f6feb;
+                selection-color: #ffffff;
+            }
+            QSpinBox::up-button {
+                subcontrol-origin: border;
+                subcontrol-position: top right;
+                width: 20px;
+                border-left: 1px solid #d0d7de;
+                border-bottom: 1px solid #e5e7eb;
+                border-top-right-radius: 4px;
+                background-color: #f6f8fa;
+            }
+            QSpinBox::down-button {
+                subcontrol-origin: border;
+                subcontrol-position: bottom right;
+                width: 20px;
+                border-left: 1px solid #d0d7de;
+                border-bottom-right-radius: 4px;
+                background-color: #f6f8fa;
+            }
+            QSpinBox::up-button:hover, QSpinBox::down-button:hover {
+                background-color: #e8eef5;
+            }
+            QSpinBox::up-button:pressed, QSpinBox::down-button:pressed {
+                background-color: #dbeafe;
+            }
+            QSpinBox::up-button:disabled, QSpinBox::down-button:disabled {
+                background-color: #f3f4f6;
+                border-left-color: #d8dee4;
+            }
             QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
                 background-color: #f3f4f6;
                 color: #8c959f;
                 border-color: #d8dee4;
-            }
+            }"""
+            + spin_arrow_qss
+            + """
             QComboBox QAbstractItemView {
                 background-color: #ffffff;
                 color: #1f2328;
@@ -1433,6 +1545,7 @@ class MainWindow(QMainWindow):
         self.spin_qps = QSpinBox()
         self.spin_qps.setRange(1, 60)
         self.spin_qps.setValue(15)
+        self.spin_qps.setMinimumWidth(82)
         self.spin_qps.setToolTip(
             "同时发起的翻译请求并发数，越大越快（默认 15；Gemini 免费层设为 1 时自动启用 15 RPM 平滑限速）"
         )
@@ -1440,6 +1553,7 @@ class MainWindow(QMainWindow):
         self.spin_timeout.setRange(10, 300)
         self.spin_timeout.setValue(90)
         self.spin_timeout.setSuffix(" 秒")
+        self.spin_timeout.setMinimumWidth(104)
         self.spin_timeout.setToolTip("单次翻译请求的读取超时时间（默认 90 秒）")
         perf_row.addWidget(QLabel("并发 QPS："))
         perf_row.addWidget(self.spin_qps)
@@ -1475,7 +1589,7 @@ class MainWindow(QMainWindow):
         api_layout.addLayout(api_btns)
         layout.addWidget(api_box)
 
-        adv_box = QGroupBox("自定义系统提示词 & Zotero 桥接服务")
+        adv_box = QGroupBox("自定义系统提示词、桥接与托盘")
         adv_layout = QFormLayout(adv_box)
         self.edit_custom_prompt = QPlainTextEdit()
         self.edit_custom_prompt.setPlaceholderText(
@@ -1488,6 +1602,7 @@ class MainWindow(QMainWindow):
         self.spin_bridge_port = QSpinBox()
         self.spin_bridge_port.setRange(1024, 65535)
         self.spin_bridge_port.setValue(18890)
+        self.spin_bridge_port.setMinimumWidth(96)
         btn_restart_bridge = QPushButton("应用并重启桥接")
         btn_restart_bridge.clicked.connect(self._on_restart_bridge)
         bridge_row.addWidget(self.chk_bridge)
@@ -1496,8 +1611,13 @@ class MainWindow(QMainWindow):
         bridge_row.addWidget(btn_restart_bridge)
         bridge_row.addStretch()
 
+        self.chk_minimize_to_tray = QCheckBox(
+            "关闭窗口时最小化到系统托盘（保持后台翻译与 Zotero 插件桥接常驻）"
+        )
+
         adv_layout.addRow("自定义提示词：", self.edit_custom_prompt)
         adv_layout.addRow("Zotero 桥接：", bridge_row)
+        adv_layout.addRow("关闭行为：", self.chk_minimize_to_tray)
         layout.addWidget(adv_box)
 
         update_box = QGroupBox("软件更新与下载加速")
@@ -1565,33 +1685,37 @@ class MainWindow(QMainWindow):
         self.history_stats_label = QLabel("共 0 条记录")
         self.history_stats_label.setStyleSheet("color: #57606a; font-size: 12px;")
 
-        btn_hist_open = QPushButton("打开译文")
-        btn_hist_open.setObjectName("primaryBtn")
-        btn_hist_open.clicked.connect(self._on_history_open_output)
+        self.btn_hist_open = QPushButton("打开译文")
+        self.btn_hist_open.setObjectName("primaryBtn")
+        self.btn_hist_open.clicked.connect(lambda _checked=False: self._on_history_open_output())
 
-        btn_hist_dir = QPushButton("打开所在目录")
-        btn_hist_dir.clicked.connect(self._on_history_open_folder)
+        self.btn_hist_open_src = QPushButton("打开原文")
+        self.btn_hist_open_src.clicked.connect(lambda _checked=False: self._on_history_open_source())
 
-        btn_hist_requeue = QPushButton("重新加入队列")
-        btn_hist_requeue.clicked.connect(self._on_history_requeue)
+        self.btn_hist_dir = QPushButton("打开所在目录")
+        self.btn_hist_dir.clicked.connect(lambda _checked=False: self._on_history_open_folder())
 
-        btn_hist_del = QPushButton("删除选中")
-        btn_hist_del.clicked.connect(self._on_history_delete_selected)
+        self.btn_hist_requeue = QPushButton("重新加入队列")
+        self.btn_hist_requeue.clicked.connect(lambda _checked=False: self._on_history_requeue())
 
-        btn_hist_clear_failed = QPushButton("清理失败记录")
-        btn_hist_clear_failed.clicked.connect(self._on_history_clear_failed)
+        self.btn_hist_del = QPushButton("删除选中")
+        self.btn_hist_del.clicked.connect(lambda _checked=False: self._on_history_delete_selected())
 
-        btn_hist_clear_all = QPushButton("清空全部")
-        btn_hist_clear_all.clicked.connect(self._on_history_clear_all)
+        self.btn_hist_clear_failed = QPushButton("清理失败记录")
+        self.btn_hist_clear_failed.clicked.connect(lambda _checked=False: self._on_history_clear_failed())
+
+        self.btn_hist_clear_all = QPushButton("清空全部")
+        self.btn_hist_clear_all.clicked.connect(lambda _checked=False: self._on_history_clear_all())
 
         action_bar.addWidget(self.history_stats_label)
         action_bar.addStretch()
-        action_bar.addWidget(btn_hist_open)
-        action_bar.addWidget(btn_hist_dir)
-        action_bar.addWidget(btn_hist_requeue)
-        action_bar.addWidget(btn_hist_del)
-        action_bar.addWidget(btn_hist_clear_failed)
-        action_bar.addWidget(btn_hist_clear_all)
+        action_bar.addWidget(self.btn_hist_open)
+        action_bar.addWidget(self.btn_hist_open_src)
+        action_bar.addWidget(self.btn_hist_dir)
+        action_bar.addWidget(self.btn_hist_requeue)
+        action_bar.addWidget(self.btn_hist_del)
+        action_bar.addWidget(self.btn_hist_clear_failed)
+        action_bar.addWidget(self.btn_hist_clear_all)
         layout.addLayout(action_bar)
 
         self.history_table = DropQueueTable()
@@ -1607,7 +1731,7 @@ class MainWindow(QMainWindow):
         self.history_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.history_table.customContextMenuRequested.connect(self._on_history_context_menu)
         self.history_table.cellDoubleClicked.connect(self._on_history_double_clicked)
-        self.history_table.delete_pressed.connect(self._on_history_delete_selected)
+        self.history_table.delete_pressed.connect(lambda: self._on_history_delete_selected())
 
         h_hdr = self.history_table.horizontalHeader()
         for col in range(7):
@@ -1655,6 +1779,7 @@ class MainWindow(QMainWindow):
         self.edit_custom_prompt.setPlainText(self.config.custom_prompt)
         self.chk_bridge.setChecked(self.config.bridge_enabled)
         self.spin_bridge_port.setValue(self.config.bridge_port)
+        self.chk_minimize_to_tray.setChecked(self.config.minimize_to_tray)
         self.chk_auto_check_update.setChecked(self.config.auto_check_update)
         self.edit_github_mirror.setText(self.config.github_mirror)
 
@@ -1768,6 +1893,7 @@ class MainWindow(QMainWindow):
         self.config.custom_prompt = self.edit_custom_prompt.toPlainText().strip()
         self.config.bridge_enabled = self.chk_bridge.isChecked()
         self.config.bridge_port = self.spin_bridge_port.value()
+        self.config.minimize_to_tray = self.chk_minimize_to_tray.isChecked()
         self.config.auto_check_update = self.chk_auto_check_update.isChecked()
         self.config.github_mirror = self.edit_github_mirror.text().strip()
 
@@ -2922,7 +3048,7 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.information(self, "提示", "该记录对应的译文和原文件均不在原路径。")
 
-    def _on_history_open_output(self, items: list[TranslationHistoryItem] | None = None) -> None:
+    def _on_history_open_output(self, *, items: list[TranslationHistoryItem] | None = None) -> None:
         selected = items if items is not None else self._selected_history_items()
         if not selected:
             QMessageBox.information(self, "提示", "请先选中一条历史记录。")
@@ -2934,7 +3060,18 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, "文件不存在", f"译文文件不存在或已被移动：\n{out_str or '（无输出文件）'}")
 
-    def _on_history_open_folder(self, items: list[TranslationHistoryItem] | None = None) -> None:
+    def _on_history_open_source(self, *, items: list[TranslationHistoryItem] | None = None) -> None:
+        selected = items if items is not None else self._selected_history_items()
+        if not selected:
+            QMessageBox.information(self, "提示", "请先选中一条历史记录。")
+            return
+        item = selected[0]
+        if item.source_pdf and Path(item.source_pdf).is_file():
+            open_path_in_os(Path(item.source_pdf))
+        else:
+            QMessageBox.warning(self, "文件不存在", f"原 PDF 文件不存在或已被移动：\n{item.source_pdf or '（无原文件路径）'}")
+
+    def _on_history_open_folder(self, *, items: list[TranslationHistoryItem] | None = None) -> None:
         selected = items if items is not None else self._selected_history_items()
         if not selected:
             QMessageBox.information(self, "提示", "请先选中一条历史记录。")
@@ -2948,7 +3085,7 @@ class MainWindow(QMainWindow):
                     return
         QMessageBox.warning(self, "目录不存在", "未找到原文件或译文所在目录。")
 
-    def _on_history_requeue(self, items: list[TranslationHistoryItem] | None = None) -> None:
+    def _on_history_requeue(self, *, items: list[TranslationHistoryItem] | None = None) -> None:
         selected = items if items is not None else self._selected_history_items()
         if not selected:
             QMessageBox.information(self, "提示", "请先选中要重新翻译的历史记录。")
@@ -2967,7 +3104,7 @@ class MainWindow(QMainWindow):
         else:
             self.status_bar.showMessage("所选论文已在当前等待队列中", 4000)
 
-    def _on_history_delete_selected(self, target_ids: list[int] | None = None) -> None:
+    def _on_history_delete_selected(self, *, target_ids: list[int] | None = None) -> None:
         if self.history_store is None:
             return
         ids = target_ids if target_ids is not None else [it.id for it in self._selected_history_items()]
@@ -3018,19 +3155,15 @@ class MainWindow(QMainWindow):
         if not target_items:
             return
         if chosen == act_open_out:
-            self._on_history_open_output(target_items)
+            self._on_history_open_output(items=target_items)
         elif chosen == act_open_src:
-            it = target_items[0]
-            if it.source_pdf and Path(it.source_pdf).is_file():
-                open_path_in_os(Path(it.source_pdf))
-            else:
-                QMessageBox.warning(self, "文件不存在", f"原 PDF 文件不存在：\n{it.source_pdf}")
+            self._on_history_open_source(items=target_items)
         elif chosen == act_open_dir:
-            self._on_history_open_folder(target_items)
+            self._on_history_open_folder(items=target_items)
         elif chosen == act_requeue:
-            self._on_history_requeue(target_items)
+            self._on_history_requeue(items=target_items)
         elif chosen == act_del:
-            self._on_history_delete_selected(captured_ids)
+            self._on_history_delete_selected(target_ids=captured_ids)
 
     def _on_save_settings_clicked(self) -> None:
         self._save_ui_to_config()
@@ -3119,34 +3252,123 @@ class MainWindow(QMainWindow):
             f"无法获取最新版本信息：\n{err}\n\n请检查网络连接，或稍后重试。",
         )
 
+    # ------------------------------------------------------------------
+    # 系统托盘与退出生命周期
+    # ------------------------------------------------------------------
+    def _setup_tray(self) -> None:
+        if (
+            os.environ.get("PYTEST_CURRENT_TEST")
+            or os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+            or not QSystemTrayIcon.isSystemTrayAvailable()
+        ):
+            self._tray = None
+            return
+
+        icon = self.windowIcon()
+        if icon.isNull():
+            app = QApplication.instance()
+            if app is not None:
+                icon = app.windowIcon()
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip(f"科研论文双语翻译工具 v{APP_VERSION}")
+
+        menu = QMenu(self)
+        act_show = QAction("打开主界面", self)
+        act_show.triggered.connect(self.show_and_raise)
+        menu.addAction(act_show)
+
+        act_update = QAction("检查更新", self)
+        act_update.triggered.connect(self._on_tray_check_updates)
+        menu.addAction(act_update)
+
+        menu.addSeparator()
+        act_quit = QAction("退出软件", self)
+        act_quit.triggered.connect(self.quit_application)
+        menu.addAction(act_quit)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray = tray
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.show_and_raise()
+
+    def _on_tray_check_updates(self) -> None:
+        self.show_and_raise()
+        self.check_updates(silent=False)
+
+    def show_and_raise(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_application(self) -> None:
+        """显式退出整个应用（绕过最小化到托盘拦截）。"""
+        self._force_quit = True
+        if self._tray is not None:
+            self._tray.hide()
+        self.close()
+        app = QApplication.instance()
+        if app is not None and not app.quitOnLastWindowClosed():
+            app.quit()
+
     def _quit_for_update(self) -> None:
         """收到安装器拉起通知后立即优雅释放桥接与翻译子进程并退出主进程，供静默安装覆盖文件。"""
-        self._shutting_down = True
-        self._stop_bridge()
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.stop_processing()
-            self._worker.wait(6000)
-        self.close()
+        self.quit_application()
         app = QApplication.instance()
         if app is not None:
             app.quit()
 
     def closeEvent(self, event) -> None:
-        self._shutting_down = True
-        self._save_ui_to_config()
-        self._stop_bridge()
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.stop_processing()
-            if not self._worker.wait(5000):
-                # 翻译线程仍在强制清理子进程，保活等待结束避免析构运行中的 QThread
-                _retain_thread_until_finished(self._worker)
-        if self._update_worker is not None and self._update_worker.isRunning():
-            self._update_worker.cancel()
-            try:
-                self._update_worker.finished_ok.disconnect()
-                self._update_worker.failed.disconnect()
-            except Exception:
-                pass
-            self._update_worker.wait(1500)
-            self._update_worker = None
+        if (
+            not self._force_quit
+            and not self._shutting_down
+            and self.chk_minimize_to_tray.isChecked()
+            and self._tray is not None
+            and self._tray.isVisible()
+        ):
+            self._save_ui_to_config()
+            event.ignore()
+            self.hide()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                self._tray.showMessage(
+                    "科研论文双语翻译工具",
+                    "已最小化到右下角系统托盘，后台翻译与 Zotero 桥接将继续运行。单击托盘图标可恢复窗口，右键可退出。",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    3500,
+                )
+            return
+
+        if not self._shutting_down:
+            self._shutting_down = True
+            self._save_ui_to_config()
+            if self._tray is not None:
+                self._tray.hide()
+            self._stop_bridge()
+            if self._worker is not None and self._worker.isRunning():
+                self._worker.stop_processing()
+                if not self._worker.wait(5000):
+                    # 翻译线程仍在强制清理子进程，保活等待结束避免析构运行中的 QThread
+                    _retain_thread_until_finished(self._worker)
+            if self._update_worker is not None and self._update_worker.isRunning():
+                self._update_worker.cancel()
+                try:
+                    self._update_worker.finished_ok.disconnect()
+                    self._update_worker.failed.disconnect()
+                except Exception:
+                    pass
+                self._update_worker.wait(1500)
+                self._update_worker = None
         super().closeEvent(event)
+        app = QApplication.instance()
+        if app is not None and not app.quitOnLastWindowClosed():
+            app.quit()
