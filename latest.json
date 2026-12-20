@@ -1,19 +1,19 @@
 {
-  "version": "1.5.2",
-  "tag": "v1.5.2",
+  "version": "1.5.3",
+  "tag": "v1.5.3",
   "runtime_revision": 2,
-  "release_url": "https://github.com/876679875/PaperTranslator/releases/tag/v1.5.2",
-  "notes": "- **大幅瘦身安装包与增量更新包体积（保持快速解压体验不变）**：\n  - 消除 PyInstaller 双入口重复打包：GUI 主程序不再冗余打入翻译内核与科学计算库字节码，主程序体积由 25.6 MB 缩减至数 MB，后续轻量增量更新包（`Update.exe`）体积同步显著缩小。\n  - 移除 PDF 翻译不使用的 OpenCV FFmpeg 视频编解码库（节省约 39 MB 解压体积），保持图像处理与扫描件离线 OCR 零影响。\n  - 精简内置字库至 12 套核心科研中英文字体（保留思源宋体/黑体与 Noto Serif/Sans 全族，移除霞鹜文楷与 GoNotoKurrent 节省约 53 MB），并将中英文 fallback 字体族重定向至内置字体，确保翻译中英文依然完全离线开箱即用。\n  - 底层打包布局优化，`RUNTIME_REVISION` 递增至 `2`（已安装旧版点击「检查更新」将自动拉取瘦身后的完整安装包并清理旧运行库冗余文件）。",
+  "release_url": "https://github.com/876679875/PaperTranslator/releases/tag/v1.5.3",
+  "notes": "- **新增系统托盘常驻与最小化到托盘**：\n  - 点击主窗口关闭按钮时默认隐藏到右下角系统托盘，保持后台批量翻译与 Zotero 插件本地桥接持续运行；单击或双击托盘图标恢复主界面，右键菜单支持打开主界面、检查更新与彻底退出。\n  - 在「4. 模型接口与设置」中新增关闭行为开关，可自由选择关闭窗口时最小化到托盘或直接退出。\n- **修复「5. 翻译历史」按钮点击误报并新增「打开原文」**：\n  - 修复选中历史记录后点击「打开译文」「打开所在目录」「重新加入队列」「删除选中」错误提示“请先选中一条历史记录”的问题。\n  - 工具栏新增独立的「打开原文」按钮，方便直接对照原版 PDF。\n- **大幅改进参考文献与页眉跳过识别**：\n  - 新增基于 PDF 版面坐标预扫描的参考文献与重复页眉/页脚识别机制，精准跳过数字点号格式（如 `1. Author A, ...`）、双栏跨页续段、无年份专利/标准文献以及无年份卷期页眉（如 `Roiser et al. 335`、`336 International J of Engine Research 25(2)`），同时不误伤正文与 `References` 标题本身。\n- **修复 Mendeley 标题自动还原失效**：\n  - 修复 `v1.5.2` 打包瘦身误排除主程序 `PyMuPDF` 依赖导致 Mendeley UUID 文件名无法提取真实论文标题的回归问题，并增强对 32 位无横线十六进制文件名的识别。\n- **修复数字输入框增减箭头图标缺失**：\n  - 为并发 QPS、单次请求超时与桥接端口的 `QSpinBox` 补全清晰抗锯齿上下箭头按钮与悬停/禁用态样式。",
   "installer": {
-    "name": "PaperTranslator-v1.5.2-Setup.exe",
-    "url": "https://github.com/876679875/PaperTranslator/releases/download/v1.5.2/PaperTranslator-v1.5.2-Setup.exe",
-    "sha256": "35dde56b8ba23fcfa450844256e2bd68d28dc6c1360e829538a370cb6dbfae08",
-    "size": 267108455
+    "name": "PaperTranslator-v1.5.3-Setup.exe",
+    "url": "https://github.com/876679875/PaperTranslator/releases/download/v1.5.3/PaperTranslator-v1.5.3-Setup.exe",
+    "sha256": "452738ad11845a874cd3582279b59f06ed10765408c31e38c415be26bf8ebcdc",
+    "size": 268411436
   },
   "patch": {
-    "name": "PaperTranslator-v1.5.2-Update.exe",
-    "url": "https://github.com/876679875/PaperTranslator/releases/download/v1.5.2/PaperTranslator-v1.5.2-Update.exe",
-    "sha256": "ecb2f7f4749b69e0c7cab914eca864a0addaffa4ebd83fbb587c3a2ac0231546",
-    "size": 31863795
+    "name": "PaperTranslator-v1.5.3-Update.exe",
+    "url": "https://github.com/876679875/PaperTranslator/releases/download/v1.5.3/PaperTranslator-v1.5.3-Update.exe",
+    "sha256": "e842ec96fa9f832cdfc475724b8860eff00b036bccaa8ac08dde513173869a66",
+    "size": 33166971
   }
 }
