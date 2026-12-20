@@ -1,19 +1,19 @@
 {
-  "version": "1.5.1",
-  "tag": "v1.5.1",
-  "runtime_revision": 1,
-  "release_url": "https://github.com/876679875/PaperTranslator/releases/tag/v1.5.1",
-  "notes": "- **全面升级 API 服务商预设与参数控制（对齐 FormulaOCR 体验）**：\n  - 新增 **Anthropic Claude**（原生 `/v1/messages` 协议支持）、**月之暗面 Kimi**、**火山方舟（豆包）**、**腾讯混元（Hunyuan）** 与 **OpenRouter** 预设，各服务商独立保存 API Key、Base URL、模型、思考强度、并发 QPS 与超时时间，切换互不覆盖；已配 Key 的服务商在下拉框直接标注 `✓ 已配 Key`。\n  - 新增 **思考强度**（默认 / 关闭思考 / 低 / 中 / 高）与 **单次请求超时（10–300 秒）** 配置，按服务商规范注入思考参数，遇到不支持思考参数的模型自动降级回退不报 400 错误。\n  - 升级连通性测试与模型检测：返回响应耗时（ms）与分类中文错误诊断（401 密钥无效、402 欠费、403 无权限、404 模型/地址错、429 限流等）。\n- **新增「5. 翻译历史」本地持久化与展示页签**：\n  - 使用本地 SQLite（`%LOCALAPPDATA%\\PaperTranslator\\history.db`）持久化每次论文翻译记录（时间、标题、来源、引擎/模型、状态、耗时、译文与原文件路径），在线升级绝不丢失。\n  - 支持关键词实时搜索、状态筛选、多选删除、清理失败记录、双击直接打开双语译文或原版 PDF、右键打开所在目录以及一键「重新加入队列」。",
+  "version": "1.5.2",
+  "tag": "v1.5.2",
+  "runtime_revision": 2,
+  "release_url": "https://github.com/876679875/PaperTranslator/releases/tag/v1.5.2",
+  "notes": "- **大幅瘦身安装包与增量更新包体积（保持快速解压体验不变）**：\n  - 消除 PyInstaller 双入口重复打包：GUI 主程序不再冗余打入翻译内核与科学计算库字节码，主程序体积由 25.6 MB 缩减至数 MB，后续轻量增量更新包（`Update.exe`）体积同步显著缩小。\n  - 移除 PDF 翻译不使用的 OpenCV FFmpeg 视频编解码库（节省约 39 MB 解压体积），保持图像处理与扫描件离线 OCR 零影响。\n  - 精简内置字库至 12 套核心科研中英文字体（保留思源宋体/黑体与 Noto Serif/Sans 全族，移除霞鹜文楷与 GoNotoKurrent 节省约 53 MB），并将中英文 fallback 字体族重定向至内置字体，确保翻译中英文依然完全离线开箱即用。\n  - 底层打包布局优化，`RUNTIME_REVISION` 递增至 `2`（已安装旧版点击「检查更新」将自动拉取瘦身后的完整安装包并清理旧运行库冗余文件）。",
   "installer": {
-    "name": "PaperTranslator-v1.5.1-Setup.exe",
-    "url": "https://github.com/876679875/PaperTranslator/releases/download/v1.5.1/PaperTranslator-v1.5.1-Setup.exe",
-    "sha256": "7f879356648255d2fdb2e6a151ea97909f68448e637d0c5fa36587cc7526c5b3",
-    "size": 326031857
+    "name": "PaperTranslator-v1.5.2-Setup.exe",
+    "url": "https://github.com/876679875/PaperTranslator/releases/download/v1.5.2/PaperTranslator-v1.5.2-Setup.exe",
+    "sha256": "35dde56b8ba23fcfa450844256e2bd68d28dc6c1360e829538a370cb6dbfae08",
+    "size": 267108455
   },
   "patch": {
-    "name": "PaperTranslator-v1.5.1-Update.exe",
-    "url": "https://github.com/876679875/PaperTranslator/releases/download/v1.5.1/PaperTranslator-v1.5.1-Update.exe",
-    "sha256": "8b3dedad84e6e24a9d619c55d91225e066c50f1648d61121f79d14613b1a7fde",
-    "size": 55137689
+    "name": "PaperTranslator-v1.5.2-Update.exe",
+    "url": "https://github.com/876679875/PaperTranslator/releases/download/v1.5.2/PaperTranslator-v1.5.2-Update.exe",
+    "sha256": "ecb2f7f4749b69e0c7cab914eca864a0addaffa4ebd83fbb587c3a2ac0231546",
+    "size": 31863795
   }
 }
