@@ -1,19 +1,19 @@
 {
-  "version": "1.5.4",
-  "tag": "v1.5.4",
+  "version": "1.5.5",
+  "tag": "v1.5.5",
   "runtime_revision": 3,
-  "release_url": "https://github.com/876679875/PaperTranslator/releases/tag/v1.5.4",
-  "notes": "- **极轻量秒级增量更新架构（常规更新包由 31.6 MB 缩减至约 1.2 MB）**：\n  - 将应用纯业务源码独立拆分至 `_internal/app_code/`，后续常规小版本迭代仅需下发约 1.2 MB 增量补丁（不再重复传输 30 MB 第三方依赖字节码）。\n  - 因本次调整了底层打包布局，`RUNTIME_REVISION` 递增至 `3`（旧版升级至 `v1.5.4` 将自动完成一次完整包迁移，之后所有小版本更新均为约 1.2 MB 秒更）。\n- **大幅提速并加固应用内在线更新下载**：\n  - 替换内置加速节点池为实测高速稳定节点（`edgeone.gh-proxy.org`、`cdn.gh-proxy.org`、`hk.gh-proxy.org`、`gh-proxy.com`），移除已失效的 `ghfast.top`。\n  - 修复测速失败节点被误判为未测速备选线路、导致在唯一存活线路上触发低速切线而报错失败的缺陷，同时避免重复尝试已失败的热切节点。\n- **静默最小化到系统托盘**：\n  - 移除关闭窗口最小化到托盘时的 Windows 系统通知气泡提示，隐藏更清爽不打扰。",
+  "release_url": "https://github.com/876679875/PaperTranslator/releases/tag/v1.5.5",
+  "notes": "- **检查更新提速至 0.2~2 秒（告别 30+ 秒卡顿）**：\n  - 将检查更新改为多官方受信任节点并发竞速（`cdn.jsdelivr.net`、`raw.githubusercontent.com`、`api.github.com`）并收紧单连接超时与总墙钟上限，彻底避免直连 `raw.githubusercontent.com` 多 IP 累加超时拖慢几十秒；全程不降低官方源安全校验等级。",
   "installer": {
-    "name": "PaperTranslator-v1.5.4-Setup.exe",
-    "url": "https://github.com/876679875/PaperTranslator/releases/download/v1.5.4/PaperTranslator-v1.5.4-Setup.exe",
-    "sha256": "87d7db04959fcc8effdae1687b35c55474f3a1e46378653d69e05a3036e20d22",
-    "size": 268225457
+    "name": "PaperTranslator-v1.5.5-Setup.exe",
+    "url": "https://github.com/876679875/PaperTranslator/releases/download/v1.5.5/PaperTranslator-v1.5.5-Setup.exe",
+    "sha256": "0e1b7a2e6ec17cb70bf32a78299b397c7f9cf1eb4699a87319adfb3b42d49584",
+    "size": 268227281
   },
   "patch": {
-    "name": "PaperTranslator-v1.5.4-Update.exe",
-    "url": "https://github.com/876679875/PaperTranslator/releases/download/v1.5.4/PaperTranslator-v1.5.4-Update.exe",
-    "sha256": "94458cbe67c159c51dc4bef05d92b0c71276555a245c342810462b1a720fa2e2",
-    "size": 2228244
+    "name": "PaperTranslator-v1.5.5-Update.exe",
+    "url": "https://github.com/876679875/PaperTranslator/releases/download/v1.5.5/PaperTranslator-v1.5.5-Update.exe",
+    "sha256": "e183d1a8463384c8049b7ec3c00f14892c0696eb8e1e28d4a951040761595ef6",
+    "size": 2228876
   }
 }
