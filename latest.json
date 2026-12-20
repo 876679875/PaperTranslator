@@ -1,0 +1,19 @@
+{
+  "version": "1.5.1",
+  "tag": "v1.5.1",
+  "runtime_revision": 1,
+  "release_url": "https://github.com/876679875/PaperTranslator/releases/tag/v1.5.1",
+  "notes": "- **全面升级 API 服务商预设与参数控制（对齐 FormulaOCR 体验）**：\n  - 新增 **Anthropic Claude**（原生 `/v1/messages` 协议支持）、**月之暗面 Kimi**、**火山方舟（豆包）**、**腾讯混元（Hunyuan）** 与 **OpenRouter** 预设，各服务商独立保存 API Key、Base URL、模型、思考强度、并发 QPS 与超时时间，切换互不覆盖；已配 Key 的服务商在下拉框直接标注 `✓ 已配 Key`。\n  - 新增 **思考强度**（默认 / 关闭思考 / 低 / 中 / 高）与 **单次请求超时（10–300 秒）** 配置，按服务商规范注入思考参数，遇到不支持思考参数的模型自动降级回退不报 400 错误。\n  - 升级连通性测试与模型检测：返回响应耗时（ms）与分类中文错误诊断（401 密钥无效、402 欠费、403 无权限、404 模型/地址错、429 限流等）。\n- **新增「5. 翻译历史」本地持久化与展示页签**：\n  - 使用本地 SQLite（`%LOCALAPPDATA%\\PaperTranslator\\history.db`）持久化每次论文翻译记录（时间、标题、来源、引擎/模型、状态、耗时、译文与原文件路径），在线升级绝不丢失。\n  - 支持关键词实时搜索、状态筛选、多选删除、清理失败记录、双击直接打开双语译文或原版 PDF、右键打开所在目录以及一键「重新加入队列」。",
+  "installer": {
+    "name": "PaperTranslator-v1.5.1-Setup.exe",
+    "url": "https://github.com/876679875/PaperTranslator/releases/download/v1.5.1/PaperTranslator-v1.5.1-Setup.exe",
+    "sha256": "7f879356648255d2fdb2e6a151ea97909f68448e637d0c5fa36587cc7526c5b3",
+    "size": 326031857
+  },
+  "patch": {
+    "name": "PaperTranslator-v1.5.1-Update.exe",
+    "url": "https://github.com/876679875/PaperTranslator/releases/download/v1.5.1/PaperTranslator-v1.5.1-Update.exe",
+    "sha256": "8b3dedad84e6e24a9d619c55d91225e066c50f1648d61121f79d14613b1a7fde",
+    "size": 55137689
+  }
+}
