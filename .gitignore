@@ -1,0 +1,37 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Build & release artifacts
+build/
+dist/
+release_out/
+*.exe
+*.zip
+*.7z
+*.spec
+*.lnk
+*.log
+
+# Runtime user data & local cache (API keys, logs, downloaded models/fonts, custom glossaries)
+data/config.json
+data/config.json.corrupt.*
+data/logs/
+data/updates/
+data/engine_home/
+data/glossaries/*.csv
+!data/glossaries/通用科研术语表.csv
+
+# Local private handoff notes
+HANDOFF.md
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

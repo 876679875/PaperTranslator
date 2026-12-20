@@ -1,0 +1,223 @@
+name: Build & Publish Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (must match an existing vX.Y.Z tag)"
+        required: true
+      notes:
+        description: "Release notes (optional; defaults to README changelog)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-publish
+  cancel-in-progress: false
+
+env:
+  UV_LOCKED: "1"
+  PYTHONUTF8: "1"
+
+jobs:
+  build-windows-installer:
+    runs-on: windows-latest
+    steps:
+      - name: Validate release tag before checkout
+        id: validate
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $tag = $env:INPUT_TAG.Trim()
+          } else {
+            $tag = $env:REF_NAME.Trim()
+          }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            Write-Error "Invalid release tag format: '$tag' (expected vX.Y.Z)"
+            exit 1
+          }
+          $ver = $tag.Substring(1)
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "git_ref=refs/tags/$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Checkout verified release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.validate.outputs.git_ref }}
+          fetch-depth: 0
+
+      - name: Verify Inno Setup is available
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC -ErrorAction SilentlyContinue
+          $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not $iscc -and -not (Test-Path $defaultPath)) {
+            Write-Error "Inno Setup 6 (ISCC.exe) not found on runner."
+            exit 1
+          }
+          Write-Host "Inno Setup verified."
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12 and locked dependencies
+        shell: pwsh
+        run: |
+          uv python install 3.12
+          uv sync --locked --python 3.12 --group dev
+
+      - name: Rebuild Zotero plugin XPI from source
+        shell: pwsh
+        run: |
+          uv run --no-sync python zotero-plugin/build_xpi.py
+
+      - name: Run unit tests
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $out = uv run --no-sync pytest tests/ -k "not bridge_server and not mock_server" -v --tb=short 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) {
+            $summary = ($out | Where-Object { $_ -match 'FAILED|ERROR|AssertionError|E   ' } | Select-Object -First 12) -join " | "
+            if ($summary) {
+              Write-Host "::error title=Unit test failure::$summary"
+            }
+            exit $code
+          }
+
+      - name: Prepare release metadata safely
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_NOTES: ${{ github.event.inputs.notes }}
+          REL_TAG: ${{ steps.validate.outputs.tag }}
+          REL_VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          $notes = if ($env:EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_NOTES } else { "" }
+          New-Item -ItemType Directory -Force -Path release_out | Out-Null
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            uv run --no-sync python build_release.py --version "$env:REL_VERSION" --write-notes-file "release_out/release_notes.txt"
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path "release_out/release_notes.txt")) {
+              Set-Content -Path release_out/release_notes.txt -Value "科研论文双语翻译工具 $env:REL_TAG Windows 安装包正式发布。" -Encoding UTF8
+            }
+          } else {
+            Set-Content -Path release_out/release_notes.txt -Value $notes -Encoding UTF8
+          }
+
+          $runtimeRev = uv run --no-sync python -c "import sys; sys.path.insert(0, 'src'); import config; print(config.RUNTIME_REVISION)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "tag=$env:REL_TAG" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$env:REL_VERSION" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "runtime_revision=$($runtimeRev.Trim())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build Setup.exe and Update.exe with Inno Setup
+        shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          uv run --no-sync python build_release.py `
+            --version "$env:REL_VERSION" `
+            --notes-file "release_out/release_notes.txt" `
+            --download-assets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compose release body
+        shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+          REL_REV: ${{ steps.meta.outputs.runtime_revision }}
+        run: |
+          $notes = (Get-Content -Path release_out/release_notes.txt -Raw -Encoding UTF8).Trim()
+          $lines = @(
+            $notes,
+            "",
+            "### 安装说明",
+            ("- **首次安装**：下载并运行 ``PaperTranslator-v" + $env:REL_VERSION + "-Setup.exe``（已内置离线 RapidOCR 模型、版面模型与常用中英文字体，开箱即用）。"),
+            ("- **已安装旧版**：在软件右上角点击「检查更新」自动升级，或直接运行 ``PaperTranslator-v" + $env:REL_VERSION + "-Update.exe``（仅覆盖主程序与翻译核心，保留本地配置与术语表）。"),
+            "",
+            ("<!-- runtime_revision:" + $env:REL_REV + " -->")
+          )
+          Set-Content -Path release_out/release_body.md -Value ($lines -join "`n") -Encoding UTF8
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: PaperTranslator ${{ steps.meta.outputs.tag }}
+          body_path: release_out/release_body.md
+          files: |
+            release_out/PaperTranslator-v${{ steps.meta.outputs.version }}-Setup.exe
+            release_out/PaperTranslator-v${{ steps.meta.outputs.version }}-Update.exe
+            release_out/SHA256SUMS.txt
+            release_out/latest.json
+
+      - name: Sync latest.json to main branch without version downgrade
+        shell: pwsh
+        env:
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin main
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git checkout -B main origin/main
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 防止重新发布旧标签时覆盖掉 main 上更高版本的 latest.json
+          $shouldSync = $true
+          if (Test-Path -LiteralPath "latest.json") {
+            try {
+              $existing = Get-Content -LiteralPath "latest.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+              if ($existing.version -and ([version]$existing.version -gt [version]$env:REL_VERSION)) {
+                Write-Host "Skipping latest.json sync: existing main version ($($existing.version)) is newer than $env:REL_VERSION."
+                $shouldSync = $false
+              }
+            } catch {
+              Write-Warning "Could not parse existing latest.json, proceeding with update."
+            }
+          }
+
+          if ($shouldSync) {
+            Copy-Item -Force release_out/latest.json latest.json
+            $changed = git status --porcelain latest.json
+            if ($changed) {
+              git add latest.json
+              git commit -m "chore: update latest.json for $env:REL_TAG [skip ci]"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              git push origin main
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+
+      - name: Purge jsDelivr CDN cache for latest.json
+        shell: pwsh
+        env:
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          $purgeUrl = "https://purge.jsdelivr.net/gh/$env:REPO_SLUG@main/latest.json"
+          try {
+            $resp = Invoke-RestMethod -Uri $purgeUrl -Method Get -TimeoutSec 15
+            Write-Host "jsDelivr purge response:" ($resp | ConvertTo-Json -Compress)
+          } catch {
+            Write-Warning "jsDelivr cache purge failed (non-fatal): $_"
+          }

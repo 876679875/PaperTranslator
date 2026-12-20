@@ -1,0 +1,185 @@
+<div align="center">
+
+<img src="assets/app_icon.png" alt="PaperTranslator Logo" width="96" height="96" />
+
+# 科研论文双语翻译工具 · PaperTranslator
+
+**面向 Windows 的本地科研论文双语对照翻译桌面工具**  
+原版式双栏排版 · 公式图表无损保护 · 扫描件离线 OCR · 专业术语表 · Zotero 7–10 / Mendeley 联动 · 应用内增量更新
+
+[![Release](https://img.shields.io/github/v/release/876679875/PaperTranslator?style=flat-square&color=1f6feb)](https://github.com/876679875/PaperTranslator/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square)](https://github.com/876679875/PaperTranslator/releases)
+[![Python](https://img.shields.io/badge/python-3.12-3776ab?style=flat-square)](https://www.python.org/)
+[![Engine](https://img.shields.io/badge/engine-babeldoc%20%2B%20RapidOCR-0f766e?style=flat-square)](https://github.com/Byaidu/PDFMathTranslate)
+[![License](https://img.shields.io/github/license/876679875/PaperTranslator?style=flat-square&color=d97706)](LICENSE)
+
+</div>
+
+---
+
+## 核心特性
+
+- **原版式双语对照，公式与图表不错位**
+  - 基于 `babeldoc 0.7.1` 直连流式翻译内核，支持 **左右并排双语** 与 **逐页交替双语** 两种对照模式，同时可选保留纯中文译本。
+  - 自动识别并保护数学公式、编号、图表区域与页眉；默认跳过参考文献并保留英文原文，显著提速省费且便于核对引文。
+- **扫描版 PDF 三级自适应处理（内置离线 OCR）**
+  - **原生电子版 PDF**：直连解析，不走 OCR，保证最高排版精度。
+  - **双层扫描版 PDF**：自动识别并启用扫描件兼容排版模式。
+  - **纯图片扫描版 PDF**：先调用内置离线 **RapidOCR（PP-OCRv6 ONNX）** 写入坐标对齐的不可见文字层，再自动完成双语翻译，无需单独安装外部 OCR 软件。
+- **多模型引擎开箱即用，带限速与熔断保护**
+  - 内置免 Key Google 翻译、国内直连免费大模型、高性价比商业大模型及本地 Ollama 断网方案，支持一键拉取 `/models` 列表与接口连通性测试。
+  - 针对外网接口内置 5 秒硬超时快速预检；针对 Gemini 免费层内置平滑限速；遇到欠费（402）、密钥无效（401）、每日配额用尽（RPD）等错误自动熔断并输出通俗中文诊断。
+- **自定义学科专业术语库**
+  - 支持多套 CSV 术语表（`source,target,tgt_lng`）独立管理、勾选组合生效、表格可视化编辑与导入导出。
+  - 安装版术语表保存在独立用户目录，**软件在线升级与重装不会覆盖任何自定义术语库**。
+- **文献管理工具深度联动**
+  - **Zotero 7–10**：附带专用插件（`.xpi`），支持在 Zotero 内右键论文一键发往桌面翻译，翻完自动将双语 PDF 挂回原条目；也支持在桌面端只读扫描 Zotero 分类目录批量入队。
+  - **Mendeley**：支持自动探测本地 PDF 库、还原真实论文标题并批量入队，译文默认导出至「文档\Mendeley双语译文」。
+- **应用内实时增量更新**
+  - 启动自动静默检查更新，也可随时点击主窗口右上角 **「检查更新」** 手动核查。
+  - 常规业务更新仅需拉取 **约 20 MB 的轻量增量包（`Update.exe`）**，同时更新主程序与翻译核心子进程；底层运行库或内置模型变动时自动切换完整安装包（`Setup.exe`）。
+  - 下载过程支持多节点 256 KB 并发测速择优、4 线程动态分片、滑窗低速热切，以及下载后与启动安装前双重 SHA-256 强制校验。
+
+---
+
+## 下载、安装与在线升级
+
+### 首次安装
+1. 前往 [GitHub Releases](https://github.com/876679875/PaperTranslator/releases) 下载最新版的 **`PaperTranslator-vX.Y.Z-Setup.exe`**。
+2. 双击运行安装向导（默认安装至 `C:\Program Files\PaperTranslator`）。安装包已内置离线 RapidOCR 模型、版面识别模型与 15 套常用中英文字体，首次翻译中英文无需额外下载大文件。
+3. 安装完成后双击桌面 **「科研论文双语翻译工具」** 图标即可使用。
+
+### 在线自动升级
+- 在软件右上角点击 **「检查更新」**，发现新版本后点击 **「立即下载并安装」**，程序会自动测速下载、校验 SHA-256、退出旧进程、静默覆盖安装并重新启动新版。
+- 如需手动指定国内加速节点，可在 **「4. 模型接口与设置 → 软件更新与下载加速 → 更新镜像源」** 填写自定义 HTTPS 加速前缀（留空时自动在内置镜像与 GitHub 官方直连之间测速择优）。
+
+### 用户数据与术语库位置说明
+- 安装版的用户配置（`config.json`）、所有自定义术语表（`glossaries/`）与运行缓存统一保存在：
+  ```text
+  %LOCALAPPDATA%\PaperTranslator
+  ```
+- **后续在线升级（不论增量包还是完整包）均不会修改或覆盖 `%LOCALAPPDATA%\PaperTranslator` 下的配置与术语库**。
+- 若你之前使用的是早期免安装压缩包，首次改用安装版后，只需在「3. 专业术语表」点击「导入 CSV」导入旧术语表（或将旧目录 `data/glossaries/` 复制到 `%LOCALAPPDATA%\PaperTranslator\glossaries\`），此后升级将永久保留。
+
+---
+
+## 内置翻译引擎一览
+
+可在 **「4. 模型接口与设置」** 自由切换或新建方案（API Key 仅保存在本机，且子进程运行时不暴露在系统命令行中）：
+
+| 预设方案 | 默认模型 | 特点与适用场景 |
+| --- | --- | --- |
+| **Google 免费翻译** | `google-free` | 免 Key 开箱即用，适合快速预览（需可访问外网） |
+| **DeepSeek（推荐）** | `deepseek-chat` | 国内直连，学术译文自然流畅，性价比极高 |
+| **智谱 AI（免费模型）** | `glm-4-flash` | 国内直连免费额度，无外网代理时零成本首选 |
+| **硅基流动（免费模型）** | `Qwen/Qwen2.5-7B-Instruct` | 国内直连，注册即可免费调用 |
+| **通义千问 DashScope** | `qwen-plus` | 国内直连，长难句理解稳定 |
+| **Google Gemini（免费低速 / 付费高速）** | `gemini-3.5-flash-lite` | 免费层自动平滑限速防 429，付费层支持高并发 |
+| **OpenAI 官方 / 中转站** | `gpt-4o-mini` | 支持填写任意 OpenAI 兼容中转 Base URL |
+| **本机 Ollama / 自定义** | `qwen2.5:14b` | `http://127.0.0.1:11434/v1`，API Key 留空，完全断网离线翻译 |
+
+---
+
+## 文献管理软件联动
+
+### Zotero（7–10）联动
+1. 打开 Zotero，点击顶部菜单 **「工具 → 插件 → 右上角齿轮 → Install Add-on From File」**。
+2. 选择安装目录下的 `zotero-plugin/paper-translator-zotero7.xpi` 完成安装。
+3. 保持桌面工具运行，在 Zotero 中右键任意带 PDF 附件的论文点击 **「双语翻译 PDF（发送到桌面工具）」**，翻译完成后双语 PDF 自动挂载回原条目。
+4. 也可以在桌面工具第 2 页 **「Zotero 文献库」** 只读扫描分类目录并勾选批量入队。
+
+### Mendeley 联动
+1. 切换到第 2 页 **「Mendeley 联动」**，点击 **「扫描 Mendeley PDF」** 自动探测本地库并还原真实论文标题。
+2. 勾选论文批量加入翻译队列；双语译文默认输出到「文档\Mendeley双语译文」，避免污染 Mendeley 内部缓存目录。
+
+---
+
+## 常见问题（FAQ）
+
+<details>
+<summary><b>Q1：点击“检查更新”升级软件时，我自建的术语库和 API 配置会被覆盖吗？</b></summary>
+
+不会。安装版的所有配置（`config.json`）与专业术语表（`glossaries/*.csv`）均独立存放在 `%LOCALAPPDATA%\PaperTranslator`，与程序安装目录 `C:\Program Files\PaperTranslator` 完全分离。无论增量更新还是完整覆盖安装，都不会改动你的个人术语表与 API 配置。
+</details>
+
+<details>
+<summary><b>Q2：没有外网代理（梯子）能直接用吗？</b></summary>
+
+可以。打开「4. 模型接口与设置」，切换至 **DeepSeek**、**智谱 AI（`glm-4-flash` 免费）**、**硅基流动**、**通义千问** 或本机 **Ollama** 均可国内直连使用。
+</details>
+
+<details>
+<summary><b>Q3：老旧扫描版 PDF 能翻译吗？</b></summary>
+
+可以。程序会自动区分原生电子版、双层扫描版与纯图片扫描版：纯图片扫描件会自动调用内置离线 RapidOCR（PP-OCRv6）先识别出坐标对齐的文字层，再完成双语对照排版。
+</details>
+
+<details>
+<summary><b>Q4：应用内更新下载慢或连不上 GitHub 怎么办？</b></summary>
+
+程序下载安装包前会自动并发测速内置国内加速节点与 GitHub 官方直连并择优启用，中段掉速还会自动热切线路。如果当前网络环境均不稳定，可在「4. 模型接口与设置 → 更新镜像源」填入你常用的 HTTPS 加速前缀，或点击更新弹窗中的「打开 Release 页」通过浏览器下载。
+</details>
+
+---
+
+## 本地开发与自动化发版
+
+### 从源码运行与测试
+```powershell
+# 1. 使用 uv 安装严格锁定的运行与开发依赖（Python 3.12）
+uv sync --locked --group dev
+
+# 2. 启动桌面端
+uv run python app.py
+
+# 3. 运行单元测试
+uv run pytest tests/ -k "not bridge_server and not mock_server" -v
+```
+
+### 发布新版本
+
+#### 方式一：GitHub Actions 全自动构建发布（推荐）
+1. 同步更新 `src/config.py`（`APP_VERSION`）、`pyproject.toml`、`version_info.txt` 中的版本号，并在下方 `## 更新日志` 补写 `### vX.Y.Z` 条目（若底层依赖或内置模型变化，同步递增 `RUNTIME_REVISION`）。
+2. 提交推送至 `main` 后打标签推送：
+   ```powershell
+   git tag -a v1.5.0 -m "PaperTranslator v1.5.0"
+   git push origin v1.5.0
+   ```
+3. GitHub Actions（`windows-latest`）会自动完成单测、重建 Zotero XPI、拉取离线 RapidOCR 模型与 15 套中英文字体、通过 Inno Setup 6 编译 `Setup.exe` 与 `Update.exe`、发布 GitHub Release、回写 `latest.json` 到 `main` 分支并刷新 jsDelivr 缓存。
+
+#### 方式二：本地打包
+安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（`winget install JRSoftware.InnoSetup`）后运行：
+
+```powershell
+uv run python build_release.py --version 1.5.0 --update-manifest
+```
+
+若仅需生成本地免安装压缩包，可追加 `--portable-zip` 参数。
+
+---
+
+## 更新日志
+
+### v1.5.0
+
+- **新增应用内自动检查更新与轻量增量升级**：
+  - 接入 GitHub Releases 实时版本检测（直连 GitHub Raw，自动回退 jsDelivr CDN 与 Releases API 兜底）。
+  - 支持多节点 256 KB 并发测速择优、4 线程动态分片下载、低速自动切线及下载后与启动安装前双重 SHA-256 强制校验。
+  - 双包分层升级：业务更新仅推送轻量增量包（同时覆盖主程序与 `_internal/pbt_worker.exe`），底层依赖或内置模型变动时通过 `RUNTIME_REVISION` 自动切换完整安装包。
+- **安装目录与用户数据彻底解耦**：
+  - 安装版默认部署至 `C:\Program Files\PaperTranslator`，用户配置、术语表与运行缓存独立保存于 `%LOCALAPPDATA%\PaperTranslator`，升级覆盖绝不丢失个人配置与自建术语库。
+  - 内置 `babeldoc` 版面模型与 15 个常用中英文字体独立存放于只读预置缓存目录，首次运行按需原子补齐到用户可写目录。
+- **安全加固与开源工程化**：
+  - 翻译子进程 API Key 改由专用环境变量传递并即时清除，不再出现在系统进程命令行；接口检测禁止跨源重定向携带 `Authorization` 头；本地 Zotero 桥接移除通配 CORS 并拒绝 UNC 路径。
+  - 新增 Inno Setup 6 完整安装与增量更新脚本、GitHub Actions 全自动构建发布流水线及 27 项自动化单元测试。
+
+---
+
+## 开源协议与致谢
+
+本项目基于 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) 开源，与核心排版翻译引擎 `babeldoc` 许可条款保持一致。
+
+感谢以下优秀开源项目：
+- [babeldoc / PDFMathTranslate](https://github.com/Byaidu/PDFMathTranslate)（AGPL-3.0）
+- [PySide6 / Qt for Python](https://www.qt.io/qt-for-python)（LGPL-3.0）
+- [RapidOCR](https://github.com/RapidAI/RapidOCR)（Apache-2.0）

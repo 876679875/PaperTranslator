@@ -1,0 +1,15 @@
+{
+  "manifest_version": 2,
+  "name": "科研论文双语翻译桥接插件",
+  "version": "1.0.0",
+  "description": "在 Zotero 条目右键菜单中一键发送 PDF 到本地双语翻译桌面工具，翻译完成后自动将双语 PDF 挂回原条目。",
+  "author": "Local Research Tool",
+  "applications": {
+    "zotero": {
+      "id": "paper-bilingual-translator@local.tool",
+      "update_url": "https://localhost/paper-bilingual-translator/updates.json",
+      "strict_min_version": "6.999",
+      "strict_max_version": "10.*"
+    }
+  }
+}
