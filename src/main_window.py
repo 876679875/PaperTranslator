@@ -792,7 +792,6 @@ class MainWindow(QMainWindow):
         self.bridge_server: LocalBridgeServer | None = None
         self._shutting_down = False
         self._force_quit = False
-        self._tray_hint_shown = False
         self._tray: QSystemTrayIcon | None = None
         self._update_worker: _UpdateCheckWorker | None = None
         self._update_check_silent = False
@@ -1632,7 +1631,7 @@ class MainWindow(QMainWindow):
 
         self.edit_github_mirror = QLineEdit()
         self.edit_github_mirror.setPlaceholderText(
-            "可选，如 https://gh-proxy.com/（留空时自动测速择优内置镜像与 GitHub 官方源）"
+            "可选，如 https://edgeone.gh-proxy.org/（留空时自动测速择优内置国内加速节点与 GitHub 官方源）"
         )
         update_layout.addRow("自动检查：", update_top_row)
         update_layout.addRow("更新镜像源：", self.edit_github_mirror)
@@ -3338,14 +3337,6 @@ class MainWindow(QMainWindow):
             self._save_ui_to_config()
             event.ignore()
             self.hide()
-            if not self._tray_hint_shown:
-                self._tray_hint_shown = True
-                self._tray.showMessage(
-                    "科研论文双语翻译工具",
-                    "已最小化到右下角系统托盘，后台翻译与 Zotero 桥接将继续运行。单击托盘图标可恢复窗口，右键可退出。",
-                    QSystemTrayIcon.MessageIcon.Information,
-                    3500,
-                )
             return
 
         if not self._shutting_down:

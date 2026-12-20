@@ -346,6 +346,20 @@ def _write_worker_version_info(target_version: str) -> Path:
     return out_path
 
 
+# 外置到 _internal/app_code/ 的纯业务模块（常规增量更新只替换此目录，无需重写 30 MB 第三方库 PYZ）
+APP_CODE_MODULES: tuple[str, ...] = (
+    "bridge_server",
+    "config",
+    "engine_worker",
+    "glossary",
+    "history",
+    "library_scanner",
+    "main_window",
+    "runner",
+    "updater",
+)
+
+
 def _write_spec_file(version: str) -> Path:
     spec_path = ROOT_DIR / f"{APP_NAME}.spec"
     excludes_repr = repr(EXCLUDE_MODULES)
@@ -355,7 +369,8 @@ def _write_spec_file(version: str) -> Path:
     worker_version_file_repr = repr(str(_write_worker_version_info(version)))
     src_repr = repr(str(SRC_DIR))
     app_script_repr = repr(str(ROOT_DIR / "app.py"))
-    worker_script_repr = repr(str(SRC_DIR / "engine_worker.py"))
+    worker_script_repr = repr(str(SRC_DIR / "worker_entry.py"))
+    app_code_mods_repr = repr(set(APP_CODE_MODULES))
 
     spec_content = f'''# -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_dynamic_libs, collect_submodules
@@ -424,6 +439,11 @@ worker_a = Analysis(
 )
 
 MERGE((gui_a, "gui", "{APP_NAME}"), (worker_a, "worker", "pbt_worker"))
+
+# 从 PYZ 归档中剔除纯业务模块，确保运行期 100% 从 _internal/app_code/ 加载最新增量代码
+_APP_CODE_MODS = {app_code_mods_repr}
+gui_a.pure = [item for item in gui_a.pure if item[0] not in _APP_CODE_MODS]
+worker_a.pure = [item for item in worker_a.pure if item[0] not in _APP_CODE_MODS]
 
 gui_pyz = PYZ(gui_a.pure)
 gui_exe = EXE(
@@ -541,6 +561,23 @@ def copy_runtime_resources() -> None:
             internal_worker.unlink()
         shutil.move(str(root_worker), str(internal_worker))
 
+    # 0.2 写入外置纯业务代码目录 _internal/app_code/（常规增量更新只需更新此目录，包体约 1.2 MB）
+    import py_compile
+
+    app_code_dir = APP_DIST_DIR / "_internal" / "app_code"
+    if app_code_dir.exists():
+        shutil.rmtree(app_code_dir)
+    app_code_dir.mkdir(parents=True, exist_ok=True)
+    for mod_name in APP_CODE_MODULES:
+        src_py = SRC_DIR / f"{mod_name}.py"
+        if not src_py.is_file():
+            raise FileNotFoundError(f"缺少必需的业务源码模块：{src_py}")
+        dst_py = app_code_dir / f"{mod_name}.py"
+        shutil.copy2(src_py, dst_py)
+        py_compile.compile(str(dst_py), doraise=True)
+    # 清理 py_compile 产生的 __pycache__，保持分发目录干净且跨 Python 补丁版本无多余字节码
+    shutil.rmtree(app_code_dir / "__pycache__", ignore_errors=True)
+
     # 0.5 补齐 delvewheel 的 hyperscan.libs 与 shapely.libs（防止 PyInstaller DLL 去重导致扩展加载失败）
     import site
 
@@ -652,9 +689,17 @@ def stage_clean_dist(dist_app_dir: Path, staging_dir: Path) -> None:
     exe_src = dist_app_dir / f"{APP_NAME}.exe"
     internal_src = dist_app_dir / "_internal"
     worker_src = internal_src / "pbt_worker.exe"
-    if not exe_src.is_file() or not internal_src.is_dir() or not worker_src.is_file():
+    app_code_cfg = internal_src / "app_code" / "config.py"
+    app_code_worker = internal_src / "app_code" / "engine_worker.py"
+    if (
+        not exe_src.is_file()
+        or not internal_src.is_dir()
+        or not worker_src.is_file()
+        or not app_code_cfg.is_file()
+        or not app_code_worker.is_file()
+    ):
         raise FileNotFoundError(
-            f"打包产物不完整（需要 {APP_NAME}.exe、_internal 及 _internal/pbt_worker.exe）：{dist_app_dir}"
+            f"打包产物不完整（需要 {APP_NAME}.exe、_internal/pbt_worker.exe 及 _internal/app_code/）：{dist_app_dir}"
         )
 
     staging_dir.mkdir(parents=True, exist_ok=True)

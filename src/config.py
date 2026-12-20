@@ -19,9 +19,12 @@ from urllib.parse import urlparse
 
 
 def get_app_root_dir() -> Path:
-    """兼容源码运行与 PyInstaller 打包后的 exe 目录定位。"""
+    """兼容源码运行与 PyInstaller 打包后的 exe 目录定位（含 _internal/pbt_worker.exe 子进程）。"""
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
+        exe_dir = Path(sys.executable).resolve().parent
+        if exe_dir.name.lower() == "_internal" and (exe_dir.parent / "_internal").is_dir():
+            return exe_dir.parent
+        return exe_dir
     return Path(__file__).resolve().parent.parent
 
 
@@ -172,10 +175,10 @@ def get_default_data_dir() -> Path:
     return fallback
 
 
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.5.4"
 GITHUB_REPO = "876679875/PaperTranslator"
-# 仅在打包底层依赖（PySide6 / babeldoc / rapidocr / 预置模型缓存）变化时递增，用于区分轻量增量更新与完整安装包升级
-RUNTIME_REVISION = 2
+# 仅在打包底层依赖（PySide6 / babeldoc / rapidocr / 预置模型缓存 / 增量布局）变化时递增，用于区分轻量增量更新与完整安装包升级
+RUNTIME_REVISION = 3
 
 REASONING_EFFORT_OPTIONS: tuple[tuple[str, str], ...] = (
     ("default", "默认（由模型自动决定）"),

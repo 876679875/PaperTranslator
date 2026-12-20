@@ -78,15 +78,21 @@ def test_select_best_asset_by_runtime_revision_and_layout(tmp_path: Path) -> Non
     assert updater.select_best_asset(setup, patch, remote_runtime_revision=None, current_runtime_revision=1) == setup
     assert updater.select_best_asset(setup, patch, remote_runtime_revision=1, current_runtime_revision=1, allow_patch=False) == setup
 
-    # 旧版根目录 Worker 布局自动禁止 patch
+    # 旧版根目录 Worker 或无 _internal/app_code 布局自动禁止 patch
     legacy_dir = tmp_path / "legacy_app"
     (legacy_dir / "_internal").mkdir(parents=True)
     (legacy_dir / "pbt_worker.exe").write_bytes(b"MZ")
     assert not updater.is_patch_layout_supported(legacy_dir)
 
+    mid_dir = tmp_path / "mid_app"
+    (mid_dir / "_internal").mkdir(parents=True)
+    (mid_dir / "_internal" / "pbt_worker.exe").write_bytes(b"MZ")
+    assert not updater.is_patch_layout_supported(mid_dir)
+
     new_dir = tmp_path / "new_app"
-    (new_dir / "_internal").mkdir(parents=True)
+    (new_dir / "_internal" / "app_code").mkdir(parents=True)
     (new_dir / "_internal" / "pbt_worker.exe").write_bytes(b"MZ")
+    (new_dir / "_internal" / "app_code" / "config.py").write_text("APP_VERSION='1.5.4'\n", encoding="utf-8")
     assert updater.is_patch_layout_supported(new_dir)
 
 
@@ -183,7 +189,8 @@ def test_build_candidate_urls_ordering_and_validation() -> None:
     raw = f"https://github.com/{REPO}/releases/download/v1.5.1/PaperTranslator-v1.5.1-Update.exe"
     urls_default = updater.build_candidate_urls(raw, prefer_direct=False)
     assert urls_default[-1] == raw
-    assert urls_default[0].startswith("https://gh-proxy.com/")
+    assert urls_default[0].startswith("https://edgeone.gh-proxy.org/")
+    assert not any("ghfast.top" in u for u in urls_default)
 
     urls_proxy = updater.build_candidate_urls(raw, prefer_direct=True)
     assert urls_proxy[0] == raw
@@ -193,6 +200,46 @@ def test_build_candidate_urls_ordering_and_validation() -> None:
 
     urls_http = updater.build_candidate_urls(raw, github_mirror="http://insecure.example.com")
     assert not any("insecure.example.com" in u for u in urls_http)
+
+
+def test_failed_probe_not_treated_as_unprobed_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    total = 5 * 1024 * 1024
+    raw_url = f"https://github.com/{REPO}/releases/download/v1.5.4/PaperTranslator-v1.5.4-Update.exe"
+    fake_sha = "a" * 64
+    asset = updater.UpdateAsset(
+        name="PaperTranslator-v1.5.4-Update.exe",
+        url=raw_url,
+        sha256=fake_sha,
+        size=total,
+        kind="patch",
+    )
+
+    def fake_probe(url: str, **kwargs):
+        if "edgeone.gh-proxy.org" in url:
+            return (True, url, total, 500_000.0)
+        raise ConnectionError("dead mirror")
+
+    captured: dict[str, object] = {}
+
+    def fake_parallel(range_sources, *, total, part_path, has_unprobed_fallbacks, **kwargs):
+        captured["range_sources"] = list(range_sources)
+        captured["has_unprobed_fallbacks"] = has_unprobed_fallbacks
+        part_path.write_bytes(b"MZ" + b"0" * (total - 2))
+        return total, fake_sha
+
+    monkeypatch.setattr(updater, "has_system_proxy", lambda: False)
+    monkeypatch.setattr(updater, "_probe_range_support", fake_probe)
+    monkeypatch.setattr(updater, "_download_parallel_chunks", fake_parallel)
+
+    out = updater.download_update_asset(asset, version="1.5.4", repo=REPO, dest_dir=tmp_path)
+    assert out.is_file()
+    # 其余镜像全部明确报错失败，绝不能将其误算作未测速备选线路而掐断唯一存活线路
+    assert captured["has_unprobed_fallbacks"] is False
+    assert len(captured["range_sources"]) == 1
+    assert "edgeone.gh-proxy.org" in captured["range_sources"][0][0]
 
 
 def test_download_update_asset_verification_limits_and_cache(
@@ -424,10 +471,12 @@ def test_build_release_version_consistency_and_portable_zip_privacy_guard(tmp_pa
 
     # 构造含个人配置与非白名单术语表的 dist，验证 portable_zip 强制拦截
     fake_dist = tmp_path / "dist_app"
-    (fake_dist / "_internal").mkdir(parents=True)
+    (fake_dist / "_internal" / "app_code").mkdir(parents=True)
     (fake_dist / "data" / "glossaries").mkdir(parents=True)
     (fake_dist / f"{build_release.APP_NAME}.exe").write_bytes(b"MZ")
     (fake_dist / "_internal" / "pbt_worker.exe").write_bytes(b"MZ")
+    (fake_dist / "_internal" / "app_code" / "config.py").write_text("APP_VERSION='1.5.4'\n", encoding="utf-8")
+    (fake_dist / "_internal" / "app_code" / "engine_worker.py").write_text("def main(a): return 0\n", encoding="utf-8")
     (fake_dist / "data" / "config.json").write_text('{"api_key": "secret"}', encoding="utf-8")
 
     with pytest.raises(RuntimeError, match="隐私泄露"):

@@ -147,8 +147,8 @@ uv run pytest tests/ -k "not bridge_server and not mock_server" -v
 1. 同步更新 `src/config.py`（`APP_VERSION`）、`pyproject.toml`、`version_info.txt` 中的版本号，并在下方 `## 更新日志` 补写 `### vX.Y.Z` 条目（若底层依赖或内置模型变化，同步递增 `RUNTIME_REVISION`）。
 2. 提交推送至 `main` 后打标签推送：
    ```powershell
-   git tag -a v1.5.3 -m "PaperTranslator v1.5.3"
-   git push origin v1.5.3
+   git tag -a v1.5.4 -m "PaperTranslator v1.5.4"
+   git push origin v1.5.4
    ```
 3. GitHub Actions（`windows-latest`）会自动完成单测、重建 Zotero XPI、拉取离线 RapidOCR 模型与 12 套中英文字体、通过 Inno Setup 6 编译 `Setup.exe` 与 `Update.exe`、发布 GitHub Release、回写 `latest.json` 到 `main` 分支并刷新 jsDelivr 缓存。
 
@@ -156,7 +156,7 @@ uv run pytest tests/ -k "not bridge_server and not mock_server" -v
 安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（`winget install JRSoftware.InnoSetup`）后运行：
 
 ```powershell
-uv run python build_release.py --version 1.5.3 --update-manifest
+uv run python build_release.py --version 1.5.4 --update-manifest
 ```
 
 若仅需生成本地免安装压缩包，可追加 `--portable-zip` 参数。
@@ -164,6 +164,17 @@ uv run python build_release.py --version 1.5.3 --update-manifest
 ---
 
 ## 更新日志
+
+### v1.5.4
+
+- **极轻量秒级增量更新架构（常规更新包由 31.6 MB 缩减至约 1.2 MB）**：
+  - 将应用纯业务源码独立拆分至 `_internal/app_code/`，后续常规小版本迭代仅需下发约 1.2 MB 增量补丁（不再重复传输 30 MB 第三方依赖字节码）。
+  - 因本次调整了底层打包布局，`RUNTIME_REVISION` 递增至 `3`（旧版升级至 `v1.5.4` 将自动完成一次完整包迁移，之后所有小版本更新均为约 1.2 MB 秒更）。
+- **大幅提速并加固应用内在线更新下载**：
+  - 替换内置加速节点池为实测高速稳定节点（`edgeone.gh-proxy.org`、`cdn.gh-proxy.org`、`hk.gh-proxy.org`、`gh-proxy.com`），移除已失效的 `ghfast.top`。
+  - 修复测速失败节点被误判为未测速备选线路、导致在唯一存活线路上触发低速切线而报错失败的缺陷，同时避免重复尝试已失败的热切节点。
+- **静默最小化到系统托盘**：
+  - 移除关闭窗口最小化到托盘时的 Windows 系统通知气泡提示，隐藏更清爽不打扰。
 
 ### v1.5.3
 

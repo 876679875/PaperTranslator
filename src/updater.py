@@ -37,8 +37,10 @@ ProgressCallback = Callable[[int, int, str], None]
 
 # 内置国内 GitHub 下载加速候选前缀（仅用于传输受官方 SHA-256 校验保护的安装包二进制，绝不用于获取清单）
 DEFAULT_GITHUB_MIRRORS: tuple[str, ...] = (
+    "https://edgeone.gh-proxy.org/",
+    "https://cdn.gh-proxy.org/",
+    "https://hk.gh-proxy.org/",
     "https://gh-proxy.com/",
-    "https://ghfast.top/",
 )
 
 _GITHUB_URL_PREFIXES = (
@@ -350,13 +352,14 @@ def is_trusted_asset_url(
 
 
 def is_patch_layout_supported(install_dir: Path | None = None) -> bool:
-    """检查当前安装目录是否满足轻量增量补丁前提（旧版根目录 Worker 布局需自动回退完整包）。"""
+    """检查当前安装目录是否满足极轻量增量补丁前提（需具备 _internal/pbt_worker.exe 与 _internal/app_code/ 布局）。"""
     if not getattr(sys, "frozen", False) and install_dir is None:
         return True
     root = (install_dir or get_app_root_dir()).resolve()
     internal_dir = root / "_internal"
     internal_worker = internal_dir / "pbt_worker.exe"
-    return internal_dir.is_dir() and internal_worker.is_file()
+    app_code_config = internal_dir / "app_code" / "config.py"
+    return internal_dir.is_dir() and internal_worker.is_file() and app_code_config.is_file()
 
 
 def _normalize_mirror_prefix(prefix: str) -> str:
@@ -859,6 +862,7 @@ def _download_parallel_chunks(
     progress_cb: ProgressCallback | None,
     cancel_event: threading.Event | None,
     workers: int = _PARALLEL_WORKERS,
+    tried_urls_out: set[str] | None = None,
 ) -> tuple[int, str]:
     """使用 4 线程动态小分片队列（每片 <= 4 MB）并发拉取，严格校验 Content-Range 与写入边界。"""
     if not range_sources:
@@ -889,6 +893,8 @@ def _download_parallel_chunks(
         with state_lock:
             idx = active_src_idx
             url, label = range_sources[idx]
+            if tried_urls_out is not None:
+                tried_urls_out.add(url)
             return idx, url, label
 
     def _maybe_switch_or_abort(now: float) -> bool:
@@ -1165,19 +1171,20 @@ def _rank_candidates_by_speed(
     *,
     raw_url: str = "",
     cancel_event: threading.Event | None = None,
-) -> list[tuple[str, tuple[bool, str, int, float] | None]]:
-    """并发用 256 KB 采样测速候选节点：按真实吞吐排序并给予 GitHub 官方 CDN 稳定性加权。"""
+) -> list[tuple[str, tuple[bool, str, int, float] | None, str]]:
+    """并发用 256 KB 采样测速候选节点：明确区分成功(ok)/超时未完成(unprobed)/明确失败(failed)。"""
     if len(candidates) <= 1:
-        return [(u, None) for u in candidates]
+        return [(u, None, "unprobed") for u in candidates]
 
     results: list[tuple[str, tuple[bool, str, int, float]]] = []
-    remaining: list[str] = []
+    timed_out: list[str] = []
+    failed: list[str] = []
 
     def _probe_one(u: str) -> tuple[str, tuple[bool, str, int, float]]:
         info = _probe_range_support(u, timeout=(3.5, 5.5))
         return (u, info)
 
-    pool = ThreadPoolExecutor(max_workers=min(len(candidates), 4))
+    pool = ThreadPoolExecutor(max_workers=min(len(candidates), 6))
     future_map = {pool.submit(_probe_one, u): u for u in candidates}
     official_fut = next((f for f, u in future_map.items() if raw_url and u == raw_url), None)
     pending = set(future_map.keys())
@@ -1202,18 +1209,18 @@ def _rank_candidates_by_speed(
                         if official_fut is not None and official_fut in pending:
                             grace_deadline = now + 2.0
                         else:
-                            grace_deadline = now + 0.5
+                            grace_deadline = now + 0.6
                     elif fut is official_fut:
                         grace_deadline = min(grace_deadline, now + 0.35)
                 except Exception:
-                    remaining.append(u)
+                    failed.append(u)
                     if fut is official_fut and results:
                         grace_deadline = min(
                             grace_deadline or (time.monotonic() + 0.35),
                             time.monotonic() + 0.35,
                         )
         for fut in pending:
-            remaining.append(future_map[fut])
+            timed_out.append(future_map[fut])
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
@@ -1224,11 +1231,13 @@ def _rank_candidates_by_speed(
         return (1 if can_range else 0, effective_bps)
 
     results.sort(key=_rank_key, reverse=True)
-    ordered: list[tuple[str, tuple[bool, str, int, float] | None]] = [
-        (u, info) for u, info in results
+    ordered: list[tuple[str, tuple[bool, str, int, float] | None, str]] = [
+        (u, info, "ok") for u, info in results
     ]
-    for u in remaining:
-        ordered.append((u, None))
+    for u in timed_out:
+        ordered.append((u, None, "unprobed"))
+    for u in failed:
+        ordered.append((u, None, "failed"))
     return ordered
 
 
@@ -1298,29 +1307,38 @@ def download_update_asset(
             cancel_event=cancel_event,
         )
     else:
-        ranked_entries = [(u, None) for u in candidates]
+        ranked_entries = [(u, None, "unprobed") for u in candidates]
 
     total_candidates = len(ranked_entries)
-    probed_range_pool: list[tuple[int, str, str, int]] = []
-    for pos_idx, (u, info) in enumerate(ranked_entries, start=1):
-        if info is not None:
+    probed_range_pool: list[tuple[int, str, str, str, int]] = []
+    for pos_idx, (u, info, p_state) in enumerate(ranked_entries, start=1):
+        if p_state == "ok" and info is not None:
             can_r, res_u, p_total, _bps = info
             if can_r and p_total >= _PARALLEL_MIN_BYTES and (asset.size <= 0 or p_total == asset.size):
                 probed_range_pool.append(
                     (
                         pos_idx,
+                        u,
                         res_u,
                         f"{describe_download_source(u, asset.url)} {pos_idx}/{total_candidates}",
                         p_total,
                     )
                 )
 
+    attempted_candidates: set[str] = set()
     last_error = "未知下载错误"
-    for idx, (url, probed_info) in enumerate(ranked_entries, start=1):
+    for idx, (url, probed_info, _probe_state) in enumerate(ranked_entries, start=1):
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("已取消下载")
+        if url in attempted_candidates:
+            continue
+        attempted_candidates.add(url)
 
-        has_more = idx < total_candidates
+        # 仅当后续存在真正尚未失败的备选线路时才允许低速切线，绝不掐断最后一条存活线路
+        has_viable_more = any(
+            ranked_entries[k][2] != "failed" and ranked_entries[k][0] not in attempted_candidates
+            for k in range(idx, total_candidates)
+        )
         source_name = describe_download_source(url, asset.url)
         source_tag = f"{source_name} {idx}/{total_candidates}"
         if progress_cb:
@@ -1339,21 +1357,39 @@ def download_update_asset(
                     size_matches = asset.size <= 0 or probed_total == asset.size
                     if can_range and probed_total >= _PARALLEL_MIN_BYTES and size_matches:
                         pool_sources: list[tuple[str, str]] = [(resolved_url, source_tag)]
-                        for p_idx, p_url, p_label, p_tot in probed_range_pool:
-                            if p_idx > idx and p_tot == probed_total and p_url != resolved_url:
+                        resolved_to_cand: dict[str, str] = {resolved_url: url}
+                        for p_idx, p_cand, p_url, p_label, p_tot in probed_range_pool:
+                            if (
+                                p_idx > idx
+                                and p_cand not in attempted_candidates
+                                and p_tot == probed_total
+                                and p_url != resolved_url
+                            ):
                                 pool_sources.append((p_url, p_label))
+                                resolved_to_cand[p_url] = p_cand
+                        # 仅统计真正超时未测完的备选线路，已探测失败的死链绝不计入
                         unprobed_after = any(
-                            ranked_entries[k][1] is None for k in range(idx, total_candidates)
+                            ranked_entries[k][2] == "unprobed"
+                            and ranked_entries[k][0] not in attempted_candidates
+                            for k in range(idx, total_candidates)
                         )
-                        downloaded, actual_sha = _download_parallel_chunks(
-                            pool_sources,
-                            total=probed_total,
-                            part_path=part_path,
-                            has_unprobed_fallbacks=unprobed_after,
-                            progress_cb=progress_cb,
-                            cancel_event=cancel_event,
-                        )
-                        used_parallel = True
+                        tried_resolved: set[str] = set()
+                        try:
+                            downloaded, actual_sha = _download_parallel_chunks(
+                                pool_sources,
+                                total=probed_total,
+                                part_path=part_path,
+                                has_unprobed_fallbacks=unprobed_after,
+                                progress_cb=progress_cb,
+                                cancel_event=cancel_event,
+                                tried_urls_out=tried_resolved,
+                            )
+                            used_parallel = True
+                        finally:
+                            for r_u in tried_resolved:
+                                cand_u = resolved_to_cand.get(r_u)
+                                if cand_u:
+                                    attempted_candidates.add(cand_u)
                 except RuntimeError as exc:
                     if "已取消下载" in str(exc) or "下载过慢" in str(exc):
                         raise
@@ -1372,7 +1408,7 @@ def download_update_asset(
                     expected_size=asset.size,
                     part_path=part_path,
                     source_label=source_tag,
-                    has_more_candidates=has_more,
+                    has_more_candidates=has_viable_more,
                     progress_cb=progress_cb,
                     cancel_event=cancel_event,
                 )

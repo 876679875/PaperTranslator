@@ -9,6 +9,9 @@ from pathlib import Path
 
 if getattr(sys, "frozen", False):
     ROOT_DIR = Path(sys.executable).resolve().parent
+    APP_CODE_DIR = ROOT_DIR / "_internal" / "app_code"
+    if APP_CODE_DIR.is_dir() and str(APP_CODE_DIR) not in sys.path:
+        sys.path.insert(0, str(APP_CODE_DIR))
 else:
     ROOT_DIR = Path(__file__).resolve().parent
     SRC_DIR = ROOT_DIR / "src"
