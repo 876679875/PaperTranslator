@@ -14,7 +14,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from config import AppConfig, BUNDLED_CACHE_DIR, DATA_DIR, PROJECT_ROOT, _is_loopback_url
+from config import (
+    AppConfig,
+    BUNDLED_CACHE_DIR,
+    DATA_DIR,
+    PROJECT_ROOT,
+    _is_loopback_url,
+    is_anthropic_endpoint,
+    normalize_reasoning_effort,
+)
 
 
 ENGINE_WORKER_SCRIPT = Path(__file__).resolve().parent / "engine_worker.py"
@@ -250,6 +258,7 @@ class TranslationResult:
     mono_pdf: Path | None = None
     return_code: int = 0
     error: str = ""
+    duration_sec: float = 0.0
 
 
 def resolve_python_console_executable() -> str:
@@ -375,6 +384,14 @@ def build_pdf2zh_command(
         )
         if base_url:
             cmd.extend(["--openai-base-url", base_url])
+        if is_anthropic_endpoint(base_url, profile.engine_type):
+            cmd.extend(["--api-protocol", "anthropic"])
+        effort = normalize_reasoning_effort(getattr(profile, "reasoning_effort", "default"))
+        if effort != "default":
+            cmd.extend(["--reasoning-effort", effort])
+        req_timeout = max(10, min(300, int(getattr(profile, "timeout", 90) or 90)))
+        if req_timeout != 90:
+            cmd.extend(["--request-timeout", str(req_timeout)])
 
     cmd.extend(
         [
@@ -768,4 +785,5 @@ class TranslationRunner:
             dual_pdf=dual_pdf,
             mono_pdf=mono_pdf,
             return_code=0,
+            duration_sec=reported_seconds,
         )

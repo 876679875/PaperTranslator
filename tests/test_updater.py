@@ -419,7 +419,8 @@ def test_cross_origin_redirect_strips_authorization_header() -> None:
 def test_build_release_version_consistency_and_portable_zip_privacy_guard(tmp_path: Path) -> None:
     build_release.verify_version_consistency(cfg_mod.APP_VERSION)
     notes = build_release.extract_changelog_notes(cfg_mod.APP_VERSION)
-    assert "自动检查更新" in notes
+    assert len(notes) > 20
+    assert "自动检查更新" in build_release.extract_changelog_notes("1.5.0")
 
     # 构造含个人配置与非白名单术语表的 dist，验证 portable_zip 强制拦截
     fake_dist = tmp_path / "dist_app"

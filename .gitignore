@@ -21,6 +21,9 @@ release_out/
 # Runtime user data & local cache (API keys, logs, downloaded models/fonts, custom glossaries)
 data/config.json
 data/config.json.corrupt.*
+data/history.db
+data/history.db-shm
+data/history.db-wal
 data/logs/
 data/updates/
 data/engine_home/

@@ -146,16 +146,16 @@ def test_build_pdf2zh_command_and_redaction(tmp_path: Path) -> None:
     assert "--google" in g_cmd
     assert "--openai" not in g_cmd
     assert "--no-auto-extract-glossary" in g_cmd
-    # 验证默认顺序与统一命名：Google 免 Key -> DeepSeek -> 智谱/硅基(统一免费模型) -> 通义千问 -> Gemini 双方案 -> OpenAI
+    # 验证默认顺序与统一命名：Google 免 Key -> DeepSeek -> Claude -> Gemini 双方案 -> OpenAI -> 国内主流 -> 自定义
     ids = [p.id for p in g_cfg.profiles]
     assert ids[0] == "google_free" and g_cfg.profiles[0].qps == 2
     assert ids[1] == "deepseek" and g_cfg.profiles[1].qps == 15
-    assert ids.index("gemini_free") < ids.index("gemini_paid") < ids.index("openai")
+    assert ids.index("claude") < ids.index("gemini_free") < ids.index("gemini_paid") < ids.index("openai")
     by_id = {p.id: p for p in g_cfg.profiles}
     assert by_id["gemini_free"].name == "Google Gemini（免费低速版）" and by_id["gemini_free"].qps == 1
     assert by_id["gemini_paid"].name == "Google Gemini（付费高速版）" and by_id["gemini_paid"].qps == 15
-    assert by_id["zhipu_free"].name == "智谱 AI · glm-4-flash（免费模型）"
-    assert by_id["siliconflow"].name == "硅基流动 · Qwen2.5-7B（免费模型）"
+    assert by_id["zhipu_free"].name == "智谱 AI · BigModel（含免费模型）"
+    assert by_id["siliconflow"].name == "硅基流动 · SiliconFlow（含免费模型）"
 
     # 验证旧版 v1.2 / 早期 v1.3 配置加载时，内置方案自动按最新顺序排列并保留用户自建方案与 Key
     legacy_cfg = AppConfig.from_dict(
@@ -172,12 +172,15 @@ def test_build_pdf2zh_command_and_redaction(tmp_path: Path) -> None:
         }
     )
     legacy_ids = [p.id for p in legacy_cfg.profiles]
-    assert legacy_ids == ["google_free", "deepseek", "zhipu_free", "gemini_free", "gemini_paid", "openai", "custom_user1"]
+    assert legacy_ids[0] == "google_free"
+    assert legacy_ids[1] == "deepseek"
+    assert legacy_ids[-1] == "custom_user1"
+    assert {"claude", "kimi", "volcengine", "hunyuan", "openrouter"}.issubset(set(legacy_ids))
     legacy_map = {p.id: p for p in legacy_cfg.profiles}
     assert legacy_map["deepseek"].api_key == "sk-keep"
     assert legacy_map["gemini_free"].api_key == "sk-gem"
     assert legacy_map["gemini_free"].name == "Google Gemini（免费低速版）"
-    assert legacy_map["zhipu_free"].name == "智谱 AI · glm-4-flash（免费模型）"
+    assert legacy_map["zhipu_free"].name == "智谱 AI · BigModel（含免费模型）"
     assert legacy_map["google_free"].qps == 2
 
 

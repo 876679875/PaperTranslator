@@ -85,6 +85,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--openai-model", default="")
     p.add_argument("--openai-api-key", default="")
     p.add_argument("--openai-base-url", default="")
+    p.add_argument("--api-protocol", default="openai", choices=["openai", "anthropic"])
+    p.add_argument(
+        "--reasoning-effort",
+        default="default",
+        choices=["default", "none", "low", "medium", "high"],
+    )
+    p.add_argument("--request-timeout", type=int, default=90)
     p.add_argument("--lang-in", default="en")
     p.add_argument("--lang-out", default="zh")
     p.add_argument("--output", required=True)
@@ -473,6 +480,103 @@ def _validate_llm_translation_output(
     return text
 
 
+_ANTHROPIC_API_VERSION = "2023-06-01"
+
+
+def _build_openai_reasoning_extra_body(base_url: str, effort: str) -> dict:
+    """按服务商规范构建 OpenAI 兼容思考强度扩展参数（400 不支持时由调用方自动降级）。"""
+    norm = (effort or "default").strip().lower()
+    if norm not in ("none", "low", "medium", "high"):
+        return {}
+    low_url = (base_url or "").strip().lower()
+    if norm == "none":
+        if "dashscope.aliyuncs.com" in low_url:
+            return {"enable_thinking": False}
+        if any(h in low_url for h in ("deepseek.com", "bigmodel.cn", "volces.com")):
+            return {"thinking": {"type": "disabled"}}
+        return {"reasoning_effort": "none"}
+
+    extra: dict = {"reasoning_effort": norm}
+    if "dashscope.aliyuncs.com" in low_url:
+        extra["enable_thinking"] = True
+    elif any(h in low_url for h in ("deepseek.com", "bigmodel.cn", "volces.com")):
+        extra["thinking"] = {"type": "enabled"}
+    return extra
+
+
+def _apply_anthropic_reasoning_payload(payload: dict, effort: str) -> list[str]:
+    """按 Anthropic Messages API 规范注入 adaptive thinking 与 output_config.effort。"""
+    norm = (effort or "default").strip().lower()
+    if norm not in ("none", "low", "medium", "high"):
+        return []
+    if norm == "none":
+        payload["thinking"] = {"type": "disabled"}
+        return ["thinking"]
+    payload["thinking"] = {"type": "adaptive"}
+    payload["output_config"] = {"effort": norm}
+    payload["max_tokens"] = max(int(payload.get("max_tokens") or 0), 4096)
+    payload.pop("temperature", None)
+    return ["thinking", "output_config"]
+
+
+class _RetryableApiError(RuntimeError):
+    """非致命可重试异常（网络波动、超时、服务端 5xx、非法响应结构）。"""
+
+
+class _RetryableRateLimitError(RuntimeError):
+    """统一限流重试异常（保留 Retry-After 秒数）。"""
+
+    def __init__(self, message: str, retry_after: float = 0.0) -> None:
+        super().__init__(message)
+        self.retry_after = max(0.0, float(retry_after or 0.0))
+
+
+def _sanitize_secret(text: str, api_key: str = "") -> str:
+    cleaned = str(text or "")
+    if api_key and len(api_key.strip()) >= 6:
+        cleaned = cleaned.replace(api_key.strip(), "***")
+    cleaned = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{8,}", r"\1***", cleaned)
+    cleaned = re.sub(r"(?i)(x-api-key['\"\s:=]+)[A-Za-z0-9._\-]{8,}", r"\1***", cleaned)
+    cleaned = re.sub(r"\bsk-[A-Za-z0-9_\-]{12,}\b", "sk-***", cleaned)
+    return cleaned
+
+
+def _is_reasoning_param_rejected(err_text: str, injected_keys: tuple[str, ...] | list[str] = ()) -> bool:
+    """仅当 400 报错明确指向实际注入的思考参数时触发降级，防止无关 400 误判。"""
+    low = (err_text or "").lower()
+    target_keys = tuple(k.lower() for k in injected_keys) if injected_keys else (
+        "reasoning_effort",
+        "thinking",
+        "enable_thinking",
+        "output_config",
+    )
+    if not any(k in low for k in target_keys):
+        return False
+    return any(
+        tok in low
+        for tok in (
+            "unrecognized",
+            "unknown",
+            "unsupported",
+            "not permitted",
+            "extra inputs",
+            "invalid",
+            "not supported",
+            "unexpected",
+            "forbidden",
+        )
+    )
+
+
+def _build_anthropic_messages_endpoint(base_url: str) -> str:
+    clean = (base_url or "https://api.anthropic.com/v1").strip().rstrip("/")
+    if clean.endswith("/messages"):
+        return clean
+    if clean.endswith("/v1"):
+        return f"{clean}/messages"
+    return f"{clean}/v1/messages"
+
+
 def create_safe_openai_translator(
     lang_in: str,
     lang_out: str,
@@ -482,8 +586,13 @@ def create_safe_openai_translator(
     ignore_cache: bool = False,
     skip_references: bool = False,
     qps: int = 15,
+    api_protocol: str = "openai",
+    reasoning_effort: str = "default",
+    request_timeout: int = 90,
 ):
-    """带两层自动拆分、90秒超时、Gemini 免费层平滑限速与空译文拦截的 OpenAI 兼容翻译器。"""
+    """带两层自动拆分、可调超时、思考强度自适应、Anthropic 原生协议与熔断拦截的翻译器。"""
+    from types import SimpleNamespace
+
     import httpx
     import openai
     from babeldoc.babeldoc_exception.BabelDOCException import ContentFilterError
@@ -494,9 +603,12 @@ def create_safe_openai_translator(
 
     model_low = (model or "").lower()
     base_low = (base_url or "").lower()
+    use_anthropic = (api_protocol or "").strip().lower() == "anthropic" or "anthropic.com" in base_low
+    norm_effort = (reasoning_effort or "default").strip().lower()
+    eff_timeout = max(10.0, min(300.0, float(request_timeout or 90)))
     is_deepseek = "deepseek" in model_low
     is_gemini_endpoint = "generativelanguage.googleapis.com" in base_low
-    is_large_output_model = is_deepseek or is_gemini_endpoint or ("gemini" in model_low)
+    is_large_output_model = is_deepseek or is_gemini_endpoint or ("gemini" in model_low) or use_anthropic
     llm_max_tokens = 8192 if is_large_output_model else 4096
     batch_char_limit = 5000 if is_large_output_model else 3500
     single_chunk_limit = 4000 if is_large_output_model else 2600
@@ -514,6 +626,18 @@ def create_safe_openai_translator(
             self._fatal_lock = threading.Lock()
             self._fatal_error: str | None = None
             self._fatal_callback = None
+            self._use_anthropic = use_anthropic
+            self._base_url_str = base_url or ""
+            self._api_key_str = api_key or ""
+            self._reasoning_effort = norm_effort
+            self._reasoning_disabled = norm_effort == "default"
+            # 将协议与思考强度纳入翻译缓存键，避免切换思考强度后误命中旧缓存
+            if hasattr(self, "add_cache_impact_parameters"):
+                try:
+                    self.add_cache_impact_parameters("api_protocol", "anthropic" if use_anthropic else "openai")
+                    self.add_cache_impact_parameters("reasoning_effort", norm_effort)
+                except Exception:
+                    pass
             if min_request_interval > 0:
                 _emit(
                     {
@@ -521,19 +645,20 @@ def create_safe_openai_translator(
                         "message": f"[提示] Gemini 免费低并发模式已启用平滑限速（约每 {min_request_interval:.1f} 秒 1 次，避免触发 15 RPM 限流）...",
                     }
                 )
+            self._http_client = httpx.Client(
+                limits=httpx.Limits(
+                    max_connections=64,
+                    max_keepalive_connections=12,
+                    keepalive_expiry=5.0,
+                ),
+                timeout=httpx.Timeout(connect=15.0, read=eff_timeout, write=30.0, pool=30.0),
+            )
             # 替换 babeldoc 默认的 600s 超时客户端与隐藏重试，防止高并发末尾假死
             self.client = openai.OpenAI(
                 base_url=base_url,
                 api_key=api_key,
                 max_retries=0,
-                http_client=httpx.Client(
-                    limits=httpx.Limits(
-                        max_connections=64,
-                        max_keepalive_connections=12,
-                        keepalive_expiry=5.0,
-                    ),
-                    timeout=httpx.Timeout(connect=15.0, read=90.0, write=30.0, pool=30.0),
-                ),
+                http_client=self._http_client,
             )
 
         def _wait_for_pacing(self) -> None:
@@ -620,6 +745,137 @@ def create_safe_openai_translator(
                     pass
             return translation
 
+        def _call_anthropic_messages(
+            self,
+            messages: list[dict],
+            *,
+            max_tokens: int | None = None,
+        ):
+            """原生调用 Anthropic /v1/messages，严格遵守 Claude 5.5 参数规范并接入统一重试与熔断。"""
+            endpoint = _build_anthropic_messages_endpoint(self._base_url_str)
+            system_parts: list[str] = []
+            anth_messages: list[dict] = []
+            for m in messages:
+                role = str(m.get("role") or "user")
+                content = str(m.get("content") or "")
+                if role == "system":
+                    if content.strip():
+                        system_parts.append(content)
+                else:
+                    anth_messages.append(
+                        {"role": role if role in ("user", "assistant") else "user", "content": content}
+                    )
+            if not anth_messages:
+                anth_messages.append({"role": "user", "content": ""})
+
+            base_payload: dict = {
+                "model": self.model,
+                "max_tokens": int(max_tokens or self._llm_max_tokens or 4096),
+                "messages": anth_messages,
+            }
+            if system_parts:
+                base_payload["system"] = "\n\n".join(system_parts)
+            # Claude 5.5 拒绝 temperature/top_p/top_k，原生 Anthropic 请求无条件剔除采样参数
+            for forbidden_key in ("temperature", "top_p", "top_k"):
+                base_payload.pop(forbidden_key, None)
+
+            headers = {
+                "x-api-key": self._api_key_str,
+                "anthropic-version": _ANTHROPIC_API_VERSION,
+                "Content-Type": "application/json",
+            }
+
+            try_reasoning = not self._reasoning_disabled
+            resp: httpx.Response | None = None
+            for attempt in range(2):
+                payload = dict(base_payload)
+                added_keys: list[str] = []
+                if try_reasoning:
+                    added_keys = _apply_anthropic_reasoning_payload(payload, self._reasoning_effort)
+                    for forbidden_key in ("temperature", "top_p", "top_k"):
+                        payload.pop(forbidden_key, None)
+
+                self._wait_for_pacing()
+                if self._fatal_error:
+                    raise _FatalApiError(self._fatal_error)
+                try:
+                    resp = self._http_client.post(endpoint, headers=headers, json=payload)
+                except httpx.TimeoutException as exc:
+                    raise _RetryableApiError("请求超时") from exc
+                except httpx.TransportError as exc:
+                    raise _RetryableApiError("连接波动") from exc
+
+                if (
+                    resp.status_code == 400
+                    and attempt == 0
+                    and added_keys
+                    and _is_reasoning_param_rejected(resp.text, added_keys)
+                ):
+                    try_reasoning = False
+                    continue
+
+                if resp.status_code == 200:
+                    if attempt == 1 and not try_reasoning:
+                        # 仅在降级请求确认成功后才缓存禁用状态
+                        self._reasoning_disabled = True
+                    break
+
+                safe_body = _sanitize_secret(resp.text[:400], self._api_key_str)
+                fake_err = SimpleNamespace(status_code=resp.status_code, message=safe_body)
+                fatal_msg = _classify_fatal_api_error(fake_err)
+                if fatal_msg:
+                    self._trip_fatal_error(fatal_msg)
+                    raise _FatalApiError(fatal_msg)
+                if resp.status_code == 429:
+                    ra_val = 0.0
+                    ra_hdr = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
+                    if ra_hdr:
+                        try:
+                            ra_val = float(ra_hdr)
+                        except ValueError:
+                            ra_val = 0.0
+                    raise _RetryableRateLimitError(f"Anthropic HTTP 429: {safe_body[:160]}", retry_after=ra_val)
+                if resp.status_code >= 500:
+                    raise _RetryableApiError(f"服务端异常 HTTP {resp.status_code}")
+                raise RuntimeError(f"Anthropic HTTP {resp.status_code}: {safe_body[:240]}")
+
+            assert resp is not None
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise _RetryableApiError("接口返回非 JSON 内容") from exc
+            if not isinstance(data, dict):
+                raise _RetryableApiError("接口返回结构异常")
+
+            stop_reason = str(data.get("stop_reason") or "").strip().lower()
+            if stop_reason == "refusal":
+                raise ContentFilterError("Anthropic 模型因内容安全策略拒绝翻译该段")
+
+            text_out = "".join(
+                str(b.get("text") or "")
+                for b in (data.get("content") or [])
+                if isinstance(b, dict) and b.get("type") == "text"
+            )
+            finish_reason = (
+                "length" if stop_reason in ("max_tokens", "model_context_window_exceeded") else "stop"
+            )
+            usage_raw = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            in_tok = int(usage_raw.get("input_tokens") or 0)
+            out_tok = int(usage_raw.get("output_tokens") or 0)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content=text_out),
+                        finish_reason=finish_reason,
+                    )
+                ],
+                usage=SimpleNamespace(
+                    prompt_tokens=in_tok,
+                    completion_tokens=out_tok,
+                    total_tokens=in_tok + out_tok,
+                ),
+            )
+
         def _call_chat_completion(
             self,
             messages: list[dict],
@@ -627,6 +883,13 @@ def create_safe_openai_translator(
             max_tokens: int | None = None,
             rate_limit_params: dict | None = None,
         ):
+            if self._fatal_error:
+                raise _FatalApiError(self._fatal_error)
+            if self._use_anthropic:
+                response = self._call_anthropic_messages(messages, max_tokens=max_tokens)
+                self.update_token_count(response)
+                return response
+
             options = {}
             if self.send_temperature:
                 options.update(self.options)
@@ -644,38 +907,61 @@ def create_safe_openai_translator(
                 extra_headers["X-DashScope-DataInspection"] = (
                     '{"input": "disable", "output": "disable"}'
                 )
-            if self._fatal_error:
-                raise _FatalApiError(self._fatal_error)
-            try:
-                self._wait_for_pacing()
-                if self._fatal_error:
-                    raise _FatalApiError(self._fatal_error)
-                response = self.client.chat.completions.create(
-                    model=self.model,
-                    **options,
-                    messages=messages,
-                    extra_headers=extra_headers or None,
-                    extra_body=self.extra_body,
+
+            base_extra_body: dict | None = dict(self.extra_body) if isinstance(self.extra_body, dict) else None
+            try_reasoning = not self._reasoning_disabled
+
+            for attempt in range(2):
+                reasoning_extra = (
+                    _build_openai_reasoning_extra_body(self._base_url_str, self._reasoning_effort)
+                    if try_reasoning
+                    else {}
                 )
-                self.update_token_count(response)
-                return response
-            except openai.BadRequestError as e:
-                fatal_msg = _classify_fatal_api_error(e)
-                if fatal_msg:
-                    self._trip_fatal_error(fatal_msg)
-                    raise _FatalApiError(fatal_msg) from e
-                if (
-                    "系统检测到输入或生成内容可能包含不安全或敏感内容，请您避免输入易产生敏感内容的提示语，感谢您的配合。"
-                    in e.message
-                ):
-                    raise ContentFilterError(e.message) from e
-                raise
-            except openai.APIStatusError as e:
-                fatal_msg = _classify_fatal_api_error(e)
-                if fatal_msg:
-                    self._trip_fatal_error(fatal_msg)
-                    raise _FatalApiError(fatal_msg) from e
-                raise
+                merged_extra_body = (
+                    {**(base_extra_body or {}), **reasoning_extra}
+                    if reasoning_extra
+                    else base_extra_body
+                )
+                try:
+                    self._wait_for_pacing()
+                    if self._fatal_error:
+                        raise _FatalApiError(self._fatal_error)
+                    response = self.client.chat.completions.create(
+                        model=self.model,
+                        **options,
+                        messages=messages,
+                        extra_headers=extra_headers or None,
+                        extra_body=merged_extra_body,
+                    )
+                    if attempt == 1 and not try_reasoning:
+                        # 仅在降级重试成功后才缓存禁用状态
+                        self._reasoning_disabled = True
+                    self.update_token_count(response)
+                    return response
+                except openai.BadRequestError as e:
+                    if (
+                        attempt == 0
+                        and reasoning_extra
+                        and _is_reasoning_param_rejected(str(e), list(reasoning_extra.keys()))
+                    ):
+                        try_reasoning = False
+                        continue
+                    fatal_msg = _classify_fatal_api_error(e)
+                    if fatal_msg:
+                        self._trip_fatal_error(fatal_msg)
+                        raise _FatalApiError(fatal_msg) from e
+                    if (
+                        "系统检测到输入或生成内容可能包含不安全或敏感内容，请您避免输入易产生敏感内容的提示语，感谢您的配合。"
+                        in e.message
+                    ):
+                        raise ContentFilterError(e.message) from e
+                    raise
+                except openai.APIStatusError as e:
+                    fatal_msg = _classify_fatal_api_error(e)
+                    if fatal_msg:
+                        self._trip_fatal_error(fatal_msg)
+                        raise _FatalApiError(fatal_msg) from e
+                    raise
 
         def _invoke_with_retry(
             self,
@@ -690,13 +976,13 @@ def create_safe_openai_translator(
             while True:
                 try:
                     return call_fn()
-                except openai.RateLimitError as exc:
+                except (openai.RateLimitError, _RetryableRateLimitError) as exc:
                     rate_tries += 1
                     if rate_tries >= 6:
                         raise
-                    retry_after = 0.0
+                    retry_after = float(getattr(exc, "retry_after", 0.0) or 0.0)
                     resp_obj = getattr(exc, "response", None)
-                    if resp_obj is not None:
+                    if retry_after <= 0 and resp_obj is not None:
                         ra_hdr = resp_obj.headers.get("retry-after") or resp_obj.headers.get("Retry-After")
                         if ra_hdr:
                             try:
@@ -722,6 +1008,7 @@ def create_safe_openai_translator(
                     openai.APITimeoutError,
                     openai.APIConnectionError,
                     openai.InternalServerError,
+                    _RetryableApiError,
                     _EmptyOrTruncatedTranslationError,
                 ) as exc:
                     non_rate_tries += 1
@@ -753,6 +1040,8 @@ def create_safe_openai_translator(
                     rate_limit_params=rate_limit_params,
                 )
                 choice = response.choices[0]
+                if getattr(choice, "finish_reason", None) == "length":
+                    raise _OutputTruncatedError("普通翻译模式输出长度截断")
                 content = (choice.message.content or "").strip()
                 if (text or "").strip() and not content:
                     raise _EmptyOrTruncatedTranslationError("普通翻译模式返回空译文")
@@ -1221,6 +1510,7 @@ _OVERSEAS_HOSTS: dict[str, str] = {
     "translate.googleapis.com": "Google 免费翻译",
     "generativelanguage.googleapis.com": "Google Gemini 官方接口",
     "api.openai.com": "OpenAI 官方接口",
+    "api.anthropic.com": "Anthropic Claude 官方接口",
 }
 
 
@@ -1334,9 +1624,10 @@ async def _run(argv: list[str] | None = None) -> int:
     lang_in = normalize_babeldoc_lang(args.lang_in)
     lang_out = normalize_babeldoc_lang(args.lang_out)
 
-    # 对需要外网/代理的接口（Google 翻译 / Gemini / OpenAI 官方）先做 5 秒快速连通性预检，避免加载完模型后干等
+    # 对需要外网/代理的接口（Google 翻译 / Gemini / OpenAI / Anthropic 官方）先做 5 秒快速连通性预检，避免加载完模型后干等
     if args.google or any(
-        h in (args.openai_base_url or "").lower() for h in ("generativelanguage.googleapis.com", "api.openai.com")
+        h in (args.openai_base_url or "").lower()
+        for h in ("generativelanguage.googleapis.com", "api.openai.com", "api.anthropic.com")
     ):
         _emit({"type": "stage", "stage": "preflight", "overall_progress": 2})
         ok_net, net_msg = _check_overseas_connectivity(
@@ -1397,6 +1688,9 @@ async def _run(argv: list[str] | None = None) -> int:
             ignore_cache=False,
             skip_references=skip_references,
             qps=qps,
+            api_protocol=args.api_protocol,
+            reasoning_effort=args.reasoning_effort,
+            request_timeout=args.request_timeout,
         )
 
     glossaries: list[Glossary] = []

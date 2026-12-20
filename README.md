@@ -70,12 +70,17 @@
 | 预设方案 | 默认模型 | 特点与适用场景 |
 | --- | --- | --- |
 | **Google 免费翻译** | `google-free` | 免 Key 开箱即用，适合快速预览（需可访问外网） |
-| **DeepSeek（推荐）** | `deepseek-chat` | 国内直连，学术译文自然流畅，性价比极高 |
-| **智谱 AI（免费模型）** | `glm-4-flash` | 国内直连免费额度，无外网代理时零成本首选 |
-| **硅基流动（免费模型）** | `Qwen/Qwen2.5-7B-Instruct` | 国内直连，注册即可免费调用 |
-| **通义千问 DashScope** | `qwen-plus` | 国内直连，长难句理解稳定 |
-| **Google Gemini（免费低速 / 付费高速）** | `gemini-3.5-flash-lite` | 免费层自动平滑限速防 429，付费层支持高并发 |
+| **DeepSeek（推荐首选）** | `deepseek-chat` | 国内直连，学术译文自然流畅，性价比极高 |
+| **Anthropic Claude** | `claude-haiku-5-5` | 原生 `/v1/messages` 协议支持，长难句理解精准 |
+| **Google Gemini（免费 / 付费）** | `gemini-3.5-flash-lite` / `gemini-3.8-flash` | 免费层自动平滑限速防 429，付费层支持高并发 |
 | **OpenAI 官方 / 中转站** | `gpt-4o-mini` | 支持填写任意 OpenAI 兼容中转 Base URL |
+| **阿里云百炼（通义千问）** | `qwen-plus` | 国内直连，支持 `qwen3.8-flash` 等新模型 |
+| **月之暗面 Kimi** | `kimi-k3.1-pro-highspeed` | 国内直连，长上下文学术文本连贯度高 |
+| **智谱 AI · BigModel（含免费）** | `glm-4-flash` | 国内直连免费额度，无外网代理时零成本首选 |
+| **火山方舟（豆包）** | `doubao-seed-2-0-lite` | 国内直连，低延迟大吞吐 |
+| **腾讯混元（Hunyuan）** | `hy4-flash` | 国内直连，多语言学术翻译稳定 |
+| **OpenRouter（多模型聚合）** | `google/gemini-3.8-flash` | 一把 Key 自由切换全球主流模型 |
+| **硅基流动（含免费）** | `Qwen/Qwen2.5-7B-Instruct` | 国内直连，注册即可免费调用 |
 | **本机 Ollama / 自定义** | `qwen2.5:14b` | `http://127.0.0.1:11434/v1`，API Key 留空，完全断网离线翻译 |
 
 ---
@@ -142,8 +147,8 @@ uv run pytest tests/ -k "not bridge_server and not mock_server" -v
 1. 同步更新 `src/config.py`（`APP_VERSION`）、`pyproject.toml`、`version_info.txt` 中的版本号，并在下方 `## 更新日志` 补写 `### vX.Y.Z` 条目（若底层依赖或内置模型变化，同步递增 `RUNTIME_REVISION`）。
 2. 提交推送至 `main` 后打标签推送：
    ```powershell
-   git tag -a v1.5.0 -m "PaperTranslator v1.5.0"
-   git push origin v1.5.0
+   git tag -a v1.5.1 -m "PaperTranslator v1.5.1"
+   git push origin v1.5.1
    ```
 3. GitHub Actions（`windows-latest`）会自动完成单测、重建 Zotero XPI、拉取离线 RapidOCR 模型与 15 套中英文字体、通过 Inno Setup 6 编译 `Setup.exe` 与 `Update.exe`、发布 GitHub Release、回写 `latest.json` 到 `main` 分支并刷新 jsDelivr 缓存。
 
@@ -151,7 +156,7 @@ uv run pytest tests/ -k "not bridge_server and not mock_server" -v
 安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（`winget install JRSoftware.InnoSetup`）后运行：
 
 ```powershell
-uv run python build_release.py --version 1.5.0 --update-manifest
+uv run python build_release.py --version 1.5.1 --update-manifest
 ```
 
 若仅需生成本地免安装压缩包，可追加 `--portable-zip` 参数。
@@ -159,6 +164,16 @@ uv run python build_release.py --version 1.5.0 --update-manifest
 ---
 
 ## 更新日志
+
+### v1.5.1
+
+- **全面升级 API 服务商预设与参数控制（对齐 FormulaOCR 体验）**：
+  - 新增 **Anthropic Claude**（原生 `/v1/messages` 协议支持）、**月之暗面 Kimi**、**火山方舟（豆包）**、**腾讯混元（Hunyuan）** 与 **OpenRouter** 预设，各服务商独立保存 API Key、Base URL、模型、思考强度、并发 QPS 与超时时间，切换互不覆盖；已配 Key 的服务商在下拉框直接标注 `✓ 已配 Key`。
+  - 新增 **思考强度**（默认 / 关闭思考 / 低 / 中 / 高）与 **单次请求超时（10–300 秒）** 配置，按服务商规范注入思考参数，遇到不支持思考参数的模型自动降级回退不报 400 错误。
+  - 升级连通性测试与模型检测：返回响应耗时（ms）与分类中文错误诊断（401 密钥无效、402 欠费、403 无权限、404 模型/地址错、429 限流等）。
+- **新增「5. 翻译历史」本地持久化与展示页签**：
+  - 使用本地 SQLite（`%LOCALAPPDATA%\PaperTranslator\history.db`）持久化每次论文翻译记录（时间、标题、来源、引擎/模型、状态、耗时、译文与原文件路径），在线升级绝不丢失。
+  - 支持关键词实时搜索、状态筛选、多选删除、清理失败记录、双击直接打开双语译文或原版 PDF、右键打开所在目录以及一键「重新加入队列」。
 
 ### v1.5.0
 

@@ -351,6 +351,7 @@ common_hidden = (
         "main_window",
         "config",
         "glossary",
+        "history",
         "runner",
         "library_scanner",
         "bridge_server",
@@ -569,7 +570,15 @@ STARTER_GLOSSARY_NAME = "通用科研术语表.csv"
 
 def assert_staging_clean(staging_dir: Path) -> None:
     """对最终白名单 staging 目录执行零隐私审计，防止任何个人配置、日志、数据库或用户术语表混入分发包。"""
-    forbidden_names = {"config.json", "cache.v1.db", "cache.v1.db-shm", "cache.v1.db-wal"}
+    forbidden_names = {
+        "config.json",
+        "history.db",
+        "history.db-shm",
+        "history.db-wal",
+        "cache.v1.db",
+        "cache.v1.db-shm",
+        "cache.v1.db-wal",
+    }
     forbidden_dirs = {"logs", "updates", "engine_home"}
     for path in staging_dir.rglob("*"):
         rel = path.relative_to(staging_dir)

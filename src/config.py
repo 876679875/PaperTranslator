@@ -172,10 +172,20 @@ def get_default_data_dir() -> Path:
     return fallback
 
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 GITHUB_REPO = "876679875/PaperTranslator"
 # 仅在打包底层依赖（PySide6 / babeldoc / rapidocr / 预置模型缓存）变化时递增，用于区分轻量增量更新与完整安装包升级
 RUNTIME_REVISION = 1
+
+REASONING_EFFORT_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("default", "默认（由模型自动决定）"),
+    ("none", "关闭思考（速度最快，论文翻译推荐）"),
+    ("low", "低（轻度推理校对）"),
+    ("medium", "中（长难句均衡）"),
+    ("high", "高（深度推理精译）"),
+)
+_VALID_REASONING_EFFORTS = {code for code, _ in REASONING_EFFORT_OPTIONS}
+_ANTHROPIC_VERSION = "2023-06-01"
 
 PROJECT_ROOT = get_app_root_dir()
 ASSETS_DIR = PROJECT_ROOT / "assets"
@@ -185,9 +195,22 @@ GLOSSARY_DIR = DATA_DIR / "glossaries"
 DEFAULT_CONFIG_PATH = DATA_DIR / "config.json"
 
 
+def normalize_reasoning_effort(effort: str) -> str:
+    clean = (effort or "default").strip().lower()
+    return clean if clean in _VALID_REASONING_EFFORTS else "default"
+
+
+def is_anthropic_endpoint(base_url: str, engine_type: str = "") -> bool:
+    """判断接口是否采用 Anthropic 原生 Messages API 协议。"""
+    if (engine_type or "").strip().lower() == "anthropic":
+        return True
+    low = (base_url or "").strip().lower()
+    return "anthropic.com" in low
+
+
 @dataclass
 class ApiProfile:
-    """单套翻译接口配置（支持 OpenAI 兼容大模型与免 Key Bing 翻译；密钥仅存本地，绝不硬编码）。"""
+    """单套翻译接口配置（支持 OpenAI 兼容、Anthropic 原生与免 Key Google；密钥仅存本地，绝不硬编码）。"""
 
     id: str
     name: str
@@ -196,7 +219,10 @@ class ApiProfile:
     api_key: str = ""
     api_key_env: str = ""
     qps: int = 15
-    engine_type: str = "openai"  # "openai" | "google"
+    engine_type: str = "openai"  # "openai" | "anthropic" | "google"
+    reasoning_effort: str = "default"  # default | none | low | medium | high
+    timeout: int = 90
+    recommended_models: list[str] = field(default_factory=list)
 
     def resolved_api_key(self) -> str:
         """优先返回已填写密钥，否则尝试读取环境变量。"""
@@ -206,9 +232,13 @@ class ApiProfile:
             return os.environ.get(self.api_key_env.strip(), "").strip()
         return ""
 
+    def has_configured_key(self) -> bool:
+        """当前方案是否已配置有效 API Key（或环境变量密钥）。"""
+        return bool(self.resolved_api_key())
+
 
 def default_api_profiles() -> list[ApiProfile]:
-    """内置免 Key 免费翻译、国内直连免费大模型与常见 OpenAI 兼容服务预设。"""
+    """内置免 Key 免费翻译、国内外主流大模型（对齐 FormulaOCR 预设并适配文本翻译）与本机 Ollama 预设。"""
     return [
         ApiProfile(
             id="google_free",
@@ -219,42 +249,30 @@ def default_api_profiles() -> list[ApiProfile]:
             api_key_env="",
             qps=2,
             engine_type="google",
+            timeout=60,
+            recommended_models=["google-free"],
         ),
         ApiProfile(
             id="deepseek",
-            name="DeepSeek（推荐，性价比高）",
+            name="DeepSeek（推荐首选）",
             base_url="https://api.deepseek.com/v1",
             model="deepseek-chat",
             api_key_env="DEEPSEEK_API_KEY",
             qps=15,
             engine_type="openai",
+            timeout=90,
+            recommended_models=["deepseek-chat", "deepseek-flash", "deepseek-v4-pro", "deepseek-reasoner"],
         ),
         ApiProfile(
-            id="zhipu_free",
-            name="智谱 AI · glm-4-flash（免费模型）",
-            base_url="https://open.bigmodel.cn/api/paas/v4",
-            model="glm-4-flash",
-            api_key_env="ZHIPU_API_KEY",
-            qps=6,
-            engine_type="openai",
-        ),
-        ApiProfile(
-            id="siliconflow",
-            name="硅基流动 · Qwen2.5-7B（免费模型）",
-            base_url="https://api.siliconflow.cn/v1",
-            model="Qwen/Qwen2.5-7B-Instruct",
-            api_key_env="SILICONFLOW_API_KEY",
+            id="claude",
+            name="Anthropic Claude",
+            base_url="https://api.anthropic.com/v1",
+            model="claude-haiku-5-5",
+            api_key_env="ANTHROPIC_API_KEY",
             qps=8,
-            engine_type="openai",
-        ),
-        ApiProfile(
-            id="dashscope",
-            name="通义千问 DashScope",
-            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-            model="qwen-plus",
-            api_key_env="DASHSCOPE_API_KEY",
-            qps=15,
-            engine_type="openai",
+            engine_type="anthropic",
+            timeout=90,
+            recommended_models=["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
         ),
         ApiProfile(
             id="gemini_free",
@@ -264,15 +282,19 @@ def default_api_profiles() -> list[ApiProfile]:
             api_key_env="GEMINI_API_KEY",
             qps=1,
             engine_type="openai",
+            timeout=90,
+            recommended_models=["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"],
         ),
         ApiProfile(
             id="gemini_paid",
             name="Google Gemini（付费高速版）",
             base_url="https://generativelanguage.googleapis.com/v1beta/openai",
-            model="gemini-3.5-flash-lite",
+            model="gemini-3.8-flash",
             api_key_env="GEMINI_API_KEY",
             qps=15,
             engine_type="openai",
+            timeout=90,
+            recommended_models=["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"],
         ),
         ApiProfile(
             id="openai",
@@ -282,15 +304,101 @@ def default_api_profiles() -> list[ApiProfile]:
             api_key_env="OPENAI_API_KEY",
             qps=15,
             engine_type="openai",
+            timeout=90,
+            recommended_models=["gpt-4o-mini", "gpt-6-luna", "gpt-6.1-terra", "gpt-5.4-mini", "gpt-4o"],
+        ),
+        ApiProfile(
+            id="dashscope",
+            name="阿里云百炼（通义千问）",
+            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+            model="qwen-plus",
+            api_key_env="DASHSCOPE_API_KEY",
+            qps=15,
+            engine_type="openai",
+            timeout=90,
+            recommended_models=["qwen-plus", "qwen3.8-flash", "qwen3.6-flash", "qwen4-max", "qwen-turbo"],
+        ),
+        ApiProfile(
+            id="kimi",
+            name="月之暗面 Kimi",
+            base_url="https://api.moonshot.cn/v1",
+            model="kimi-k3.1-pro-highspeed",
+            api_key_env="MOONSHOT_API_KEY",
+            qps=8,
+            engine_type="openai",
+            timeout=90,
+            recommended_models=["kimi-k3.1-pro-highspeed", "kimi-k3.1-pro", "moonshot-v1-8k"],
+        ),
+        ApiProfile(
+            id="zhipu_free",
+            name="智谱 AI · BigModel（含免费模型）",
+            base_url="https://open.bigmodel.cn/api/paas/v4",
+            model="glm-4-flash",
+            api_key_env="ZHIPU_API_KEY",
+            qps=6,
+            engine_type="openai",
+            timeout=90,
+            recommended_models=["glm-4-flash", "glm-5.3-flash", "glm-4-plus"],
+        ),
+        ApiProfile(
+            id="volcengine",
+            name="火山方舟（豆包）",
+            base_url="https://ark.cn-beijing.volces.com/api/v3",
+            model="doubao-seed-2-0-lite",
+            api_key_env="ARK_API_KEY",
+            qps=10,
+            engine_type="openai",
+            timeout=90,
+            recommended_models=["doubao-seed-2-0-lite", "doubao-seed-2-0-mini", "doubao-seed-1.6-flash"],
+        ),
+        ApiProfile(
+            id="hunyuan",
+            name="腾讯混元（Hunyuan）",
+            base_url="https://api.hunyuan.cloud.tencent.com/v1",
+            model="hy4-flash",
+            api_key_env="HUNYUAN_API_KEY",
+            qps=10,
+            engine_type="openai",
+            timeout=90,
+            recommended_models=["hy4-flash", "hy4", "hunyuan-turbo"],
+        ),
+        ApiProfile(
+            id="openrouter",
+            name="OpenRouter（多模型聚合）",
+            base_url="https://openrouter.ai/api/v1",
+            model="google/gemini-3.8-flash",
+            api_key_env="OPENROUTER_API_KEY",
+            qps=10,
+            engine_type="openai",
+            timeout=90,
+            recommended_models=[
+                "google/gemini-3.8-flash",
+                "anthropic/claude-haiku-5-5",
+                "openai/gpt-6-luna",
+                "deepseek/deepseek-chat",
+            ],
+        ),
+        ApiProfile(
+            id="siliconflow",
+            name="硅基流动 · SiliconFlow（含免费模型）",
+            base_url="https://api.siliconflow.cn/v1",
+            model="Qwen/Qwen2.5-7B-Instruct",
+            api_key_env="SILICONFLOW_API_KEY",
+            qps=8,
+            engine_type="openai",
+            timeout=90,
+            recommended_models=["Qwen/Qwen2.5-7B-Instruct", "deepseek-ai/DeepSeek-V3"],
         ),
         ApiProfile(
             id="custom",
-            name="本地 Ollama / 自定义 OpenAI 兼容接口",
+            name="本地 Ollama / 自定义兼容接口",
             base_url="http://127.0.0.1:11434/v1",
             model="qwen2.5:14b",
             api_key_env="",
             qps=2,
             engine_type="openai",
+            timeout=120,
+            recommended_models=["qwen2.5:14b", "qwen2.5:7b"],
         ),
     ]
 
@@ -577,32 +685,57 @@ class AppConfig:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "AppConfig":
+        builtin_defaults = default_api_profiles()
+        builtin_by_id = {p.id: p for p in builtin_defaults}
         profiles_raw = raw.get("profiles")
         if isinstance(profiles_raw, list) and profiles_raw:
-            profiles = [
-                ApiProfile(
-                    id=str(item.get("id", f"custom_{idx}")),
-                    name=str(item.get("name", "未命名配置")),
-                    base_url=str(item.get("base_url", "")),
-                    model=str(item.get("model", "")),
-                    api_key=str(item.get("api_key", "")),
-                    api_key_env=str(item.get("api_key_env", "")),
-                    qps=max(1, int(item.get("qps", 15))),
-                    engine_type=str(
-                        item.get(
-                            "engine_type",
-                            "google" if str(item.get("id", "")) == "google_free" else "openai",
-                        )
-                    ),
+            profiles = []
+            for idx, item in enumerate(profiles_raw):
+                if not isinstance(item, dict) or str(item.get("id", "")) == "bing_free":
+                    continue
+                pid = str(item.get("id", f"custom_{idx}"))
+                default_ref = builtin_by_id.get(pid)
+                raw_rec = item.get("recommended_models")
+                if isinstance(raw_rec, list) and raw_rec:
+                    rec_models = [str(m).strip() for m in raw_rec if str(m).strip()]
+                elif default_ref is not None:
+                    rec_models = list(default_ref.recommended_models)
+                else:
+                    rec_models = []
+                default_engine = (
+                    default_ref.engine_type
+                    if default_ref is not None
+                    else ("google" if pid == "google_free" else "openai")
                 )
-                for idx, item in enumerate(profiles_raw)
-                if isinstance(item, dict) and str(item.get("id", "")) != "bing_free"
-            ]
+                try:
+                    raw_timeout = int(item.get("timeout", default_ref.timeout if default_ref else 90))
+                except (TypeError, ValueError):
+                    raw_timeout = 90
+                profiles.append(
+                    ApiProfile(
+                        id=pid,
+                        name=str(item.get("name", "未命名配置")),
+                        base_url=str(item.get("base_url", "")),
+                        model=str(item.get("model", "")),
+                        api_key=str(item.get("api_key", "")),
+                        api_key_env=str(item.get("api_key_env", "")),
+                        qps=max(1, int(item.get("qps", 15))),
+                        engine_type=str(item.get("engine_type", default_engine)),
+                        reasoning_effort=normalize_reasoning_effort(str(item.get("reasoning_effort", "default"))),
+                        timeout=max(10, min(300, raw_timeout)),
+                        recommended_models=rec_models,
+                    )
+                )
             # 同步旧版内置方案默认名称（不改动用户的 API Key 与自定义命名）
             legacy_name_map = {
-                ("zhipu_free", "智谱 AI · glm-4-flash（免费）"): "智谱 AI · glm-4-flash（免费模型）",
+                ("deepseek", "DeepSeek（推荐，性价比高）"): "DeepSeek（推荐首选）",
+                ("dashscope", "通义千问 DashScope"): "阿里云百炼（通义千问）",
+                ("zhipu_free", "智谱 AI · glm-4-flash（免费）"): "智谱 AI · BigModel（含免费模型）",
+                ("zhipu_free", "智谱 AI · glm-4-flash（免费模型）"): "智谱 AI · BigModel（含免费模型）",
+                ("siliconflow", "硅基流动 · Qwen2.5-7B（免费模型）"): "硅基流动 · SiliconFlow（含免费模型）",
                 ("gemini_free", "Google Gemini（免费层，平滑限速防 429）"): "Google Gemini（免费低速版）",
                 ("gemini_paid", "Google Gemini（付费层 / 赠金高速版）"): "Google Gemini（付费高速版）",
+                ("custom", "本地 Ollama / 自定义 OpenAI 兼容接口"): "本地 Ollama / 自定义兼容接口",
             }
             for prof in profiles:
                 new_name = legacy_name_map.get((prof.id, prof.name))
@@ -611,11 +744,10 @@ class AppConfig:
                 if prof.id == "google_free" and prof.qps == 4:
                     prof.qps = 2
 
-            # 自动补齐新增的免费/官方预设（不改动用户原有配置与选中方案）
-            builtin_defaults = default_api_profiles()
+            # 自动补齐所有新增的官方内置预设（不改动用户原有配置与选中方案）
             existing_ids = {p.id for p in profiles}
             for builtin in builtin_defaults:
-                if builtin.id in ("google_free", "zhipu_free", "gemini_free", "gemini_paid") and builtin.id not in existing_ids:
+                if builtin.id not in existing_ids:
                     profiles.append(builtin)
                     existing_ids.add(builtin.id)
 
@@ -623,7 +755,7 @@ class AppConfig:
             builtin_order = {p.id: idx for idx, p in enumerate(builtin_defaults)}
             profiles.sort(key=lambda p: (0, builtin_order[p.id]) if p.id in builtin_order else (1, 0))
         else:
-            profiles = default_api_profiles()
+            profiles = builtin_defaults
 
         saved_zotero = str(raw.get("zotero_data_dir", "")).strip()
         if not saved_zotero or not _safe_is_file(Path(saved_zotero) / "zotero.sqlite"):
@@ -670,33 +802,54 @@ class AppConfig:
         )
 
 
-def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> AppConfig:
+def get_default_config_path() -> Path:
+    """动态解析当前配置文件路径（响应 PBT_DATA_DIR 测试隔离环境变量）。"""
+    return get_default_data_dir() / "config.json"
+
+
+def sanitize_error_text(text: str, secret_key: str = "") -> str:
+    """脱敏接口错误正文与异常文本中的 API Key、Bearer 与 x-api-key，避免泄露到日志、弹窗或历史数据库。"""
+    cleaned = str(text or "")
+    if not cleaned:
+        return ""
+    if secret_key and len(secret_key.strip()) >= 6:
+        cleaned = cleaned.replace(secret_key.strip(), "***")
+    cleaned = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{8,}", r"\1***", cleaned)
+    cleaned = re.sub(r"(?i)(x-api-key['\"\s:=]+)[A-Za-z0-9._\-]{8,}", r"\1***", cleaned)
+    cleaned = re.sub(r"\bsk-[A-Za-z0-9_\-]{12,}\b", "sk-***", cleaned)
+    cleaned = re.sub(r"\bAIza[A-Za-z0-9_\-]{16,}\b", "AIza***", cleaned)
+    return cleaned
+
+
+def load_config(config_path: Path | None = None) -> AppConfig:
     """从本地 JSON 读取配置；若文件损坏则先自动备份，避免后续保存静默覆盖用户原配置。"""
-    if not config_path.is_file():
+    target_path = config_path if config_path is not None else get_default_config_path()
+    if not target_path.is_file():
         return AppConfig()
     try:
-        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        raw = json.loads(target_path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             return AppConfig.from_dict(raw)
     except (OSError, json.JSONDecodeError, ValueError):
         try:
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_path = config_path.with_name(f"{config_path.name}.corrupt.{stamp}")
+            backup_path = target_path.with_name(f"{target_path.name}.corrupt.{stamp}")
             if not backup_path.exists():
-                shutil.copy2(config_path, backup_path)
+                shutil.copy2(target_path, backup_path)
         except OSError:
             pass
     return AppConfig()
 
 
-def save_config(config: AppConfig, config_path: Path = DEFAULT_CONFIG_PATH) -> None:
+def save_config(config: AppConfig, config_path: Path | None = None) -> None:
     """使用临时文件 + os.replace 原子持久化配置到本地 JSON，防止异常断电损坏配置。"""
-    config_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path = config_path if config_path is not None else get_default_config_path()
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(config.to_dict(), ensure_ascii=False, indent=2)
-    tmp_path = config_path.with_name(f".{config_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp_path = target_path.with_name(f".{target_path.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         tmp_path.write_text(payload, encoding="utf-8")
-        os.replace(tmp_path, config_path)
+        os.replace(tmp_path, target_path)
     finally:
         if tmp_path.exists():
             try:
@@ -730,10 +883,10 @@ class _SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
         if not same_origin or (old_p.scheme.lower() == "https" and new_p.scheme.lower() != "https"):
             for hdr in list(new_req.headers.keys()):
-                if hdr.lower() == "authorization":
+                if hdr.lower() in ("authorization", "x-api-key"):
                     del new_req.headers[hdr]
             for hdr in list(new_req.unredirected_hdrs.keys()):
-                if hdr.lower() == "authorization":
+                if hdr.lower() in ("authorization", "x-api-key"):
                     del new_req.unredirected_hdrs[hdr]
         return new_req
 
@@ -747,15 +900,78 @@ def _build_api_opener(base_url: str) -> urllib.request.OpenerDirector:
 
 def _normalize_base_url(base_url: str) -> str:
     cleaned = base_url.strip().rstrip("/")
-    cleaned = re.sub(r"/chat/completions/?$", "", cleaned)
+    cleaned = re.sub(r"/(?:chat/completions|messages)/?$", "", cleaned)
     return cleaned.rstrip("/")
+
+
+def _classify_api_http_error(status_code: int, body_text: str, secret_key: str = "") -> str:
+    """将 HTTP 状态码和报错体脱敏后映射为清晰的中文诊断提示（对齐 FormulaOCR 分类标准）。"""
+    detail = sanitize_error_text((body_text or "").strip(), secret_key)
+    try:
+        parsed = json.loads(detail)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                parts = [str(err.get("code") or "").strip(), str(err.get("message") or "").strip()]
+                msg = " - ".join(p for p in parts if p)
+                if msg:
+                    detail = sanitize_error_text(msg, secret_key)[:220]
+            else:
+                msg = str(parsed.get("message") or parsed.get("detail") or "").strip()
+                if msg:
+                    detail = sanitize_error_text(msg, secret_key)[:220]
+    except Exception:
+        detail = detail[:220]
+
+    low = detail.lower()
+    if status_code == 402 or any(
+        tok in low
+        for tok in (
+            "insufficient_balance",
+            "insufficient_quota",
+            "insufficient balance",
+            "insufficient quota",
+            "arrears",
+            "overdue",
+            "billing",
+            "余额不足",
+            "欠费",
+            "额度不足",
+        )
+    ):
+        return f"API 账户余额不足或已欠费（HTTP {status_code}），请充值或切换免费方案。详情：{detail}"
+    if status_code == 401 or any(
+        tok in low for tok in ("invalid_api_key", "incorrect api key", "unauthorized", "authentication")
+    ):
+        return f"API Key 无效或已过期（HTTP {status_code}），请核对密钥。详情：{detail}"
+    if status_code == 403:
+        return f"无权访问该模型或接口（HTTP 403），请确认账号权限或模型已开通。详情：{detail}"
+    if status_code == 404 or any(
+        tok in low for tok in ("model_not_found", "does not exist", "not found", "invalid model")
+    ):
+        return f"模型名称或 Base URL 不正确（HTTP {status_code}），请核对地址或点击「自动检测模型」。详情：{detail}"
+    if status_code == 429 or "rate_limit" in low or "rate limit" in low:
+        return f"请求频率超限或配额受限（HTTP 429），请调低并发 QPS 或稍后再试。详情：{detail}"
+    if status_code >= 500:
+        return f"API 服务商暂时异常（HTTP {status_code}），请稍后重试。详情：{detail}"
+    return f"HTTP {status_code}: {detail}"
+
+
+def _build_models_endpoints(base_url: str) -> list[str]:
+    clean = _normalize_base_url(base_url)
+    if clean.endswith("/models"):
+        return [clean]
+    candidates = [f"{clean}/models"]
+    if not clean.endswith(("/v1", "/v3", "/v4", "/openai")):
+        candidates.append(f"{clean}/v1/models")
+    return candidates
 
 
 def fetch_openai_models(
     profile: ApiProfile,
     timeout: float = 12.0,
 ) -> tuple[bool, list[str], str]:
-    """调用 OpenAI 兼容端点 GET /models 自动获取可用模型列表。"""
+    """调用 OpenAI 或 Anthropic 兼容端点 GET /models 自动获取可用模型列表。"""
     base_url = _normalize_base_url(profile.base_url)
     api_key = profile.resolved_api_key()
     if not base_url:
@@ -763,22 +979,32 @@ def fetch_openai_models(
     if not api_key and not _is_loopback_url(base_url):
         return False, [], "请先填写 API Key（或配置对应环境变量）再自动检测模型"
 
-    url = f"{base_url}/models"
+    anthropic_mode = is_anthropic_endpoint(base_url, profile.engine_type)
     headers = {"Accept": "application/json"}
     if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+        if anthropic_mode:
+            headers["x-api-key"] = api_key
+            headers["anthropic-version"] = _ANTHROPIC_VERSION
+        else:
+            headers["Authorization"] = f"Bearer {api_key}"
 
-    req = urllib.request.Request(url, headers=headers, method="GET")
     opener = _build_api_opener(base_url)
+    last_err = ""
+    body: Any = None
+    for url in _build_models_endpoints(base_url):
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                break
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            last_err = _classify_api_http_error(exc.code, detail, secret_key=api_key)
+        except Exception as exc:
+            last_err = f"拉取模型列表失败：{sanitize_error_text(str(exc), api_key)}"
 
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:240]
-        return False, [], f"拉取模型列表失败 (HTTP {exc.code})：{detail}"
-    except Exception as exc:
-        return False, [], f"拉取模型列表失败：{exc}"
+    if body is None:
+        return False, [], last_err or "未能获取到可用模型列表"
 
     raw_items = body.get("data") if isinstance(body, dict) else body
     if not isinstance(raw_items, list):
@@ -806,24 +1032,30 @@ def fetch_openai_models(
 
 def test_google_connection(timeout: float = 12.0) -> tuple[bool, str]:
     """测试免 Key Google 免费翻译接口连通性。"""
+    import time
+
     url = (
         "https://translate.googleapis.com/translate_a/single"
         "?client=gtx&sl=en&tl=zh-CN&dt=t&q=Hello%20world"
     )
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}, method="GET")
+    t0 = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
             translated = "".join(seg[0] for seg in data[0] if seg and seg[0])
-            return True, f"免 Key Google 翻译连接正常，测试译文：{translated}"
+            ms = int(round((time.perf_counter() - t0) * 1000))
+            return True, f"免 Key Google 翻译连接正常（{ms} ms），测试译文：{translated}"
     except Exception as exc:
         return False, f"Google 翻译连通性测试失败（若无代理可改用国内直连免费的智谱 glm-4-flash）：{exc}"
 
 
-def test_openai_connection(profile: ApiProfile, timeout: float = 12.0) -> tuple[bool, str]:
-    """验证当前翻译方案连通性（自动区分免 Key Google 与 OpenAI 兼容接口）。"""
+def test_openai_connection(profile: ApiProfile, timeout: float | None = None) -> tuple[bool, str]:
+    """验证当前翻译方案连通性（自动区分免 Key Google、Anthropic 原生与 OpenAI 兼容接口）。"""
+    import time
+
     if profile.engine_type == "google":
-        return test_google_connection(timeout=timeout)
+        return test_google_connection(timeout=float(timeout or 15.0))
 
     base_url = _normalize_base_url(profile.base_url)
     api_key = profile.resolved_api_key()
@@ -836,34 +1068,59 @@ def test_openai_connection(profile: ApiProfile, timeout: float = 12.0) -> tuple[
     if not api_key and not _is_loopback_url(base_url):
         return False, "API Key 为空（也未在对应环境变量中找到）"
 
-    url = f"{base_url}/chat/completions"
-    payload = json.dumps(
-        {
-            "model": model,
-            "messages": [{"role": "user", "content": "Reply with OK."}],
-            "max_tokens": 8,
-            "temperature": 0,
-        }
-    ).encode("utf-8")
+    anthropic_mode = is_anthropic_endpoint(base_url, profile.engine_type)
     headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    if anthropic_mode:
+        url = f"{base_url}/messages" if base_url.endswith("/v1") else f"{base_url}/v1/messages"
+        if api_key:
+            headers["x-api-key"] = api_key
+        headers["anthropic-version"] = _ANTHROPIC_VERSION
+        payload = json.dumps(
+            {
+                "model": model,
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+            }
+        ).encode("utf-8")
+    else:
+        url = f"{base_url}/chat/completions"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        payload = json.dumps(
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+                "max_tokens": 8,
+                "temperature": 0,
+            }
+        ).encode("utf-8")
 
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     opener = _build_api_opener(base_url)
-
+    raw_timeout = float(timeout) if timeout is not None else float(getattr(profile, "timeout", 90) or 90)
+    eff_timeout = max(10.0, min(300.0, raw_timeout))
+    t0 = time.perf_counter()
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=eff_timeout) as resp:
             body = json.loads(resp.read().decode("utf-8", errors="replace"))
-            content = (
-                body.get("choices", [{}])[0]
-                .get("message", {})
-                .get("content", "")
-                .strip()
-            )
-            return True, f"连接成功，模型响应：{content or '(空响应)'}"
+            ms = int(round((time.perf_counter() - t0) * 1000))
+            if anthropic_mode:
+                blocks = body.get("content") if isinstance(body, dict) else []
+                content = "".join(
+                    str(b.get("text") or "")
+                    for b in (blocks or [])
+                    if isinstance(b, dict) and b.get("type") == "text"
+                ).strip()
+            else:
+                choices = body.get("choices") if isinstance(body, dict) else None
+                if not isinstance(choices, list) or not choices:
+                    return False, "接口返回了非标准响应（缺少 choices 字段），请核对 Base URL 与模型名。"
+                content = str((choices[0].get("message") or {}).get("content") or "").strip()
+            if not content:
+                return False, f"模型 {model} 返回空内容，请核对模型名或接口兼容性。"
+            return True, f"连接成功！模型 {model} 可正常调用（响应 {ms} ms，回复：{content[:40]}）"
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:260]
-        return False, f"HTTP {exc.code}: {detail}"
+        detail = exc.read().decode("utf-8", errors="replace")
+        return False, _classify_api_http_error(exc.code, detail, secret_key=api_key)
     except Exception as exc:
-        return False, f"请求失败：{exc}"
+        return False, f"请求失败：{sanitize_error_text(str(exc), api_key)}"

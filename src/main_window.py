@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import html
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -32,6 +34,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -46,6 +49,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QStatusBar,
@@ -64,16 +68,22 @@ from config import (
     DEFAULT_CONFIG_PATH,
     GLOSSARY_DIR,
     PROJECT_ROOT,
+    REASONING_EFFORT_OPTIONS,
     ApiProfile,
     AppConfig,
+    _is_loopback_url,
     detect_mendeley_dirs_with_reason,
     detect_zotero_data_dir_with_reason,
     fetch_openai_models,
+    get_default_config_path,
     load_config,
+    normalize_reasoning_effort,
+    sanitize_error_text,
     save_config,
     test_openai_connection,
 )
 from glossary import GlossaryItem, list_glossary_files, load_glossary_csv, save_glossary_csv
+from history import HistoryStore, TranslationHistoryItem
 from library_scanner import LibraryPaper, scan_mendeley_directory, scan_zotero_library
 from runner import TranslationResult, TranslationRunner
 from updater import (
@@ -694,7 +704,7 @@ class MainWindow(QMainWindow):
 
     bridge_job_received = Signal(object)
     connection_tested = Signal(bool, str)
-    models_fetched = Signal(bool, list, str, bool)
+    models_fetched = Signal(str, int, bool, list, str, bool)
 
     def __init__(self) -> None:
         super().__init__()
@@ -707,6 +717,15 @@ class MainWindow(QMainWindow):
                 break
 
         self.config: AppConfig = load_config()
+        self._active_batch_config: AppConfig | None = None
+        self._models_fetch_seq: int = 0
+        self.history_store: HistoryStore | None = None
+        self._history_init_error: str = ""
+        try:
+            self.history_store = HistoryStore()
+        except (sqlite3.Error, OSError) as exc:
+            self._history_init_error = str(exc)
+        self.history_items: list[TranslationHistoryItem] = []
         self.tasks: list[QueueTask] = []
         self._tasks_lock = threading.Lock()
         self._worker: QueueWorkerThread | None = None
@@ -736,6 +755,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._load_config_to_ui()
         self._refresh_glossary_list()
+        self._refresh_history_table()
         self._start_bridge_if_enabled()
 
         if (
@@ -756,6 +776,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_library_tab(), "2. Zotero / Mendeley 导入")
         self.tabs.addTab(self._build_glossary_tab(), "3. 专业术语表")
         self.tabs.addTab(self._build_settings_tab(), "4. 模型接口与设置")
+        self.tabs.addTab(self._build_history_tab(), "5. 翻译历史")
 
         corner_box = QWidget(self)
         corner_layout = QHBoxLayout(corner_box)
@@ -1344,10 +1365,13 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_settings_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         page = QWidget()
         layout = QVBoxLayout(page)
 
-        api_box = QGroupBox("翻译引擎与接口配置")
+        api_box = QGroupBox("翻译引擎与接口配置（各服务商独立保存 Key、模型与思考强度，切换互不覆盖）")
         api_layout = QVBoxLayout(api_box)
 
         self.api_mode_hint = QLabel("")
@@ -1357,7 +1381,7 @@ class MainWindow(QMainWindow):
         api_layout.addWidget(self.api_mode_hint)
 
         prof_bar = QHBoxLayout()
-        prof_bar.addWidget(QLabel("选择配置方案："))
+        prof_bar.addWidget(QLabel("API 服务商 / 方案："))
         self.combo_profile = QComboBox()
         self.combo_profile.currentIndexChanged.connect(self._on_profile_changed)
         btn_new_prof = QPushButton("新建方案")
@@ -1371,12 +1395,13 @@ class MainWindow(QMainWindow):
 
         form = QFormLayout()
         self.edit_prof_url = QLineEdit()
+        self.edit_prof_url.setPlaceholderText("例如：https://api.deepseek.com/v1 或自定义 OpenAI / Anthropic 兼容地址")
 
         model_row = QHBoxLayout()
         self.combo_prof_model = QComboBox()
         self.combo_prof_model.setEditable(True)
         self.combo_prof_model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.combo_prof_model.lineEdit().setPlaceholderText("点右侧自动检测，或直接输入模型名")
+        self.combo_prof_model.lineEdit().setPlaceholderText("可下拉选择推荐模型、手填或点右侧自动检测")
         self.btn_detect_models = QPushButton("自动检测模型")
         self.btn_detect_models.clicked.connect(lambda: self._on_detect_models(silent=False))
         model_row.addWidget(self.combo_prof_model, 1)
@@ -1385,7 +1410,8 @@ class MainWindow(QMainWindow):
         key_row = QHBoxLayout()
         self.edit_prof_key = QLineEdit()
         self.edit_prof_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.edit_prof_key.setPlaceholderText("填写 API Key，填完回车或失焦可自动检测模型")
+        self.edit_prof_key.setPlaceholderText("填写当前服务商独立的 API Key，填完回车或失焦自动检测模型")
+        self.edit_prof_key.textEdited.connect(self._on_api_key_text_edited)
         self.edit_prof_key.editingFinished.connect(self._on_key_editing_finished)
         self.btn_toggle_key = QPushButton("显示")
         self.btn_toggle_key.setCheckable(True)
@@ -1394,20 +1420,48 @@ class MainWindow(QMainWindow):
         key_row.addWidget(self.btn_toggle_key)
 
         self.edit_prof_env = QLineEdit()
-        self.edit_prof_env.setPlaceholderText("可选，如 DEEPSEEK_API_KEY")
+        self.edit_prof_env.setPlaceholderText("可选，如 DEEPSEEK_API_KEY / ANTHROPIC_API_KEY")
+
+        self.combo_reasoning_effort = QComboBox()
+        for code, label in REASONING_EFFORT_OPTIONS:
+            self.combo_reasoning_effort.addItem(label, code)
+        self.combo_reasoning_effort.setToolTip(
+            "控制推理模型的思考强度；不支持该参数的模型会自动兼容回退，不报 400 错误"
+        )
+
+        perf_row = QHBoxLayout()
         self.spin_qps = QSpinBox()
         self.spin_qps.setRange(1, 60)
         self.spin_qps.setValue(15)
         self.spin_qps.setToolTip(
-            "同时发起的翻译请求并发数，越大越快（默认 15；Gemini 免费层设为 1 时自动启用 15 RPM 平滑限速，付费层可设 10–15）"
+            "同时发起的翻译请求并发数，越大越快（默认 15；Gemini 免费层设为 1 时自动启用 15 RPM 平滑限速）"
         )
+        self.spin_timeout = QSpinBox()
+        self.spin_timeout.setRange(10, 300)
+        self.spin_timeout.setValue(90)
+        self.spin_timeout.setSuffix(" 秒")
+        self.spin_timeout.setToolTip("单次翻译请求的读取超时时间（默认 90 秒）")
+        perf_row.addWidget(QLabel("并发 QPS："))
+        perf_row.addWidget(self.spin_qps)
+        perf_row.addSpacing(16)
+        perf_row.addWidget(QLabel("单次请求超时："))
+        perf_row.addWidget(self.spin_timeout)
+        perf_row.addStretch()
 
         form.addRow("Base URL：", self.edit_prof_url)
         form.addRow("API Key：", key_row)
         form.addRow("模型名：", model_row)
+        form.addRow("思考强度：", self.combo_reasoning_effort)
+        form.addRow("并发与超时：", perf_row)
         form.addRow("备用环境变量：", self.edit_prof_env)
-        form.addRow("并发 QPS：", self.spin_qps)
         api_layout.addLayout(form)
+
+        self.api_status_hint = QLabel(
+            "各服务商独立保存 Key、模型与思考强度，已填 Key 会在下拉框标注 ✓ 已配 Key；支持 OpenAI 兼容与 Anthropic 原生协议。"
+        )
+        self.api_status_hint.setStyleSheet("color: #57606a; font-size: 12px;")
+        self.api_status_hint.setWordWrap(True)
+        api_layout.addWidget(self.api_status_hint)
 
         api_btns = QHBoxLayout()
         self.btn_test_api = QPushButton("测试接口连通性")
@@ -1425,9 +1479,9 @@ class MainWindow(QMainWindow):
         adv_layout = QFormLayout(adv_box)
         self.edit_custom_prompt = QPlainTextEdit()
         self.edit_custom_prompt.setPlaceholderText(
-            "可选：留空使用 pdf2zh-next 默认学术翻译提示词。如需补充学科风格或关闭思考模式（如 /no_think），可在此填写。"
+            "可选：留空使用默认学术翻译提示词。如需补充学科翻译风格要求，可在此填写。"
         )
-        self.edit_custom_prompt.setFixedHeight(95)
+        self.edit_custom_prompt.setFixedHeight(85)
 
         bridge_row = QHBoxLayout()
         self.chk_bridge = QCheckBox("开启本地 HTTP 桥接（供 Zotero 7–10 插件调用）")
@@ -1465,6 +1519,108 @@ class MainWindow(QMainWindow):
         layout.addWidget(update_box)
 
         layout.addStretch()
+        scroll.setWidget(page)
+        return scroll
+
+    def _build_history_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        if self.history_store is not None:
+            hist_tip_text = (
+                f"翻译历史独立保存在本地数据库（{self.history_store.db_path}），在线升级不会丢失。"
+                "双击「译文文件」可直接打开双语译文，双击「论文标题」可打开原版 PDF。"
+            )
+        else:
+            hist_tip_text = f"本地翻译历史数据库初始化失败（已降级禁用）：{self._history_init_error}"
+        tip = QLabel(hist_tip_text)
+        tip.setObjectName("tipBanner")
+        tip.setWordWrap(True)
+        layout.addWidget(tip)
+
+        filter_bar = QHBoxLayout()
+        self.edit_history_search = QLineEdit()
+        self.edit_history_search.setPlaceholderText("按论文标题、文件名、引擎或模型名称实时搜索...")
+        self.edit_history_search.textChanged.connect(self._refresh_history_table)
+
+        self.combo_history_status = QComboBox()
+        self.combo_history_status.addItem("全部状态", "all")
+        self.combo_history_status.addItem("已完成", "done")
+        self.combo_history_status.addItem("已跳过", "skipped")
+        self.combo_history_status.addItem("失败", "failed")
+        self.combo_history_status.addItem("已中止", "cancelled")
+        self.combo_history_status.currentIndexChanged.connect(self._refresh_history_table)
+
+        btn_hist_refresh = QPushButton("刷新")
+        btn_hist_refresh.clicked.connect(self._refresh_history_table)
+
+        filter_bar.addWidget(QLabel("搜索："))
+        filter_bar.addWidget(self.edit_history_search, 1)
+        filter_bar.addWidget(QLabel("状态："))
+        filter_bar.addWidget(self.combo_history_status)
+        filter_bar.addWidget(btn_hist_refresh)
+        layout.addLayout(filter_bar)
+
+        action_bar = QHBoxLayout()
+        self.history_stats_label = QLabel("共 0 条记录")
+        self.history_stats_label.setStyleSheet("color: #57606a; font-size: 12px;")
+
+        btn_hist_open = QPushButton("打开译文")
+        btn_hist_open.setObjectName("primaryBtn")
+        btn_hist_open.clicked.connect(self._on_history_open_output)
+
+        btn_hist_dir = QPushButton("打开所在目录")
+        btn_hist_dir.clicked.connect(self._on_history_open_folder)
+
+        btn_hist_requeue = QPushButton("重新加入队列")
+        btn_hist_requeue.clicked.connect(self._on_history_requeue)
+
+        btn_hist_del = QPushButton("删除选中")
+        btn_hist_del.clicked.connect(self._on_history_delete_selected)
+
+        btn_hist_clear_failed = QPushButton("清理失败记录")
+        btn_hist_clear_failed.clicked.connect(self._on_history_clear_failed)
+
+        btn_hist_clear_all = QPushButton("清空全部")
+        btn_hist_clear_all.clicked.connect(self._on_history_clear_all)
+
+        action_bar.addWidget(self.history_stats_label)
+        action_bar.addStretch()
+        action_bar.addWidget(btn_hist_open)
+        action_bar.addWidget(btn_hist_dir)
+        action_bar.addWidget(btn_hist_requeue)
+        action_bar.addWidget(btn_hist_del)
+        action_bar.addWidget(btn_hist_clear_failed)
+        action_bar.addWidget(btn_hist_clear_all)
+        layout.addLayout(action_bar)
+
+        self.history_table = DropQueueTable()
+        self.history_table.setAcceptDrops(False)
+        self.history_table.setColumnCount(7)
+        self.history_table.setHorizontalHeaderLabels(
+            ["时间", "论文标题（双击看原文）", "来源", "翻译引擎与模型", "状态", "耗时", "译文文件 / 说明（双击看译文）"]
+        )
+        self.history_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.history_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.history_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.history_table.setAlternatingRowColors(True)
+        self.history_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.history_table.customContextMenuRequested.connect(self._on_history_context_menu)
+        self.history_table.cellDoubleClicked.connect(self._on_history_double_clicked)
+        self.history_table.delete_pressed.connect(self._on_history_delete_selected)
+
+        h_hdr = self.history_table.horizontalHeader()
+        for col in range(7):
+            h_hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+        h_hdr.setStretchLastSection(True)
+        self.history_table.setColumnWidth(0, 145)
+        self.history_table.setColumnWidth(1, 290)
+        self.history_table.setColumnWidth(2, 70)
+        self.history_table.setColumnWidth(3, 220)
+        self.history_table.setColumnWidth(4, 75)
+        self.history_table.setColumnWidth(5, 70)
+
+        layout.addWidget(self.history_table, 1)
         return page
 
     # ------------------------------------------------------------------
@@ -1504,12 +1660,26 @@ class MainWindow(QMainWindow):
 
         self._reload_profile_combo()
 
+    @staticmethod
+    def _format_profile_combo_label(prof: ApiProfile) -> str:
+        if prof.engine_type != "google" and prof.has_configured_key():
+            return f"{prof.name}  ✓ 已配 Key"
+        return prof.name
+
+    def _refresh_profile_combo_labels(self) -> None:
+        by_id = {p.id: p for p in self.config.profiles}
+        for i in range(self.combo_profile.count()):
+            pid = str(self.combo_profile.itemData(i) or "")
+            prof = by_id.get(pid)
+            if prof is not None:
+                self.combo_profile.setItemText(i, self._format_profile_combo_label(prof))
+
     def _reload_profile_combo(self) -> None:
         self.combo_profile.blockSignals(True)
         self.combo_profile.clear()
         active_idx = 0
         for i, prof in enumerate(self.config.profiles):
-            self.combo_profile.addItem(prof.name, prof.id)
+            self.combo_profile.addItem(self._format_profile_combo_label(prof), prof.id)
             if prof.id == self.config.active_profile_id:
                 active_idx = i
         self.combo_profile.setCurrentIndex(active_idx)
@@ -1522,28 +1692,41 @@ class MainWindow(QMainWindow):
         self.edit_prof_url.setText(prof.base_url)
         self.combo_prof_model.blockSignals(True)
         self.combo_prof_model.clear()
+        choices: list[str] = []
         if prof.model:
-            self.combo_prof_model.addItem(prof.model)
-            self.combo_prof_model.setCurrentText(prof.model)
+            choices.append(prof.model)
+        for rec in getattr(prof, "recommended_models", []) or []:
+            if rec and rec not in choices:
+                choices.append(rec)
+        if choices:
+            self.combo_prof_model.addItems(choices)
+            self.combo_prof_model.setCurrentText(prof.model or choices[0])
         self.combo_prof_model.blockSignals(False)
         self.edit_prof_key.setText(prof.api_key)
         self.edit_prof_env.setText(prof.api_key_env)
         self.spin_qps.setValue(prof.qps)
+        self.spin_timeout.setValue(max(10, min(300, int(getattr(prof, "timeout", 90) or 90))))
+        r_idx = self.combo_reasoning_effort.findData(
+            normalize_reasoning_effort(getattr(prof, "reasoning_effort", "default"))
+        )
+        self.combo_reasoning_effort.setCurrentIndex(r_idx if r_idx >= 0 else 0)
 
-        # 免 Key 模式禁用无需填写的 OpenAI 字段
+        # 免 Key 模式禁用无需填写的大模型接口字段
         for widget in (
             self.edit_prof_url,
             self.edit_prof_key,
             self.btn_toggle_key,
             self.combo_prof_model,
             self.btn_detect_models,
+            self.combo_reasoning_effort,
+            self.spin_timeout,
             self.edit_prof_env,
         ):
             widget.setEnabled(not is_keyless)
 
         if is_keyless:
             self.api_mode_hint.setText(
-                "免 Key 模式可直接翻译；追求更高质量或无外网环境，推荐切换 DeepSeek 或智谱免费版。"
+                "免 Key 模式可直接翻译；追求更高质量或无外网环境，推荐切换 DeepSeek、智谱 AI 或阿里云百炼。"
             )
             self.api_mode_hint.setVisible(True)
         else:
@@ -1558,7 +1741,12 @@ class MainWindow(QMainWindow):
             prof.model = self.combo_prof_model.currentText().strip()
             prof.api_key = self.edit_prof_key.text().strip()
             prof.api_key_env = self.edit_prof_env.text().strip()
+            prof.reasoning_effort = normalize_reasoning_effort(
+                str(self.combo_reasoning_effort.currentData() or "default")
+            )
+            prof.timeout = self.spin_timeout.value()
         prof.qps = self.spin_qps.value()
+        self._refresh_profile_combo_labels()
         self.engine_status_label.setText(f"当前翻译引擎：{prof.name}")
 
         self.config.output_dir = self.edit_output_dir.text().strip()
@@ -1893,7 +2081,7 @@ class MainWindow(QMainWindow):
         prof = cfg.active_profile()
         if prof.engine_type != "google":
             base_url = prof.base_url.strip()
-            is_local = "127.0.0.1" in base_url or "localhost" in base_url
+            is_local = _is_loopback_url(base_url)
             if not prof.model.strip():
                 QMessageBox.warning(self, "缺少模型名", "请先在“4. 模型接口与设置”中选择或自动检测模型名。")
                 self.tabs.setCurrentIndex(3)
@@ -1920,11 +2108,15 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "提示", "当前队列没有待翻译的 PDF。")
                 return
 
+        # 冻结整批翻译使用的独立配置快照，防止运行期间编辑 UI 导致新 Key 配旧 Base URL 或历史模型错位
+        batch_cfg_snapshot = copy.deepcopy(cfg)
+        self._active_batch_config = batch_cfg_snapshot
+
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
         self._worker = QueueWorkerThread(
             get_next_task=self._get_next_pending_task,
-            get_config=lambda: self.config,
+            get_config=lambda snap=batch_cfg_snapshot: snap,
             parent=self,
         )
         self._worker.log_line.connect(self._append_log)
@@ -1958,8 +2150,14 @@ class MainWindow(QMainWindow):
 
     def _on_task_finished(self, task_id: str, result: TranslationResult) -> None:
         self._elapsed_timer.stop()
+        elapsed_fallback = (
+            max(0.0, time.monotonic() - self._task_start_monotonic)
+            if self._task_start_monotonic is not None
+            else 0.0
+        )
         self._task_start_monotonic = None
         self._refresh_progress_label()
+        history_payload: dict | None = None
         with self._tasks_lock:
             target_task = next((t for t in self.tasks if t.task_id == task_id), None)
             if target_task:
@@ -1968,12 +2166,34 @@ class MainWindow(QMainWindow):
                 target_task.error = result.error
                 if result.cancelled:
                     target_task.status = "已中止"
+                    hist_status = "cancelled"
                 elif result.skipped:
                     target_task.status = "已跳过"
+                    hist_status = "skipped"
                 elif result.success:
                     target_task.status = "已完成"
+                    hist_status = "done"
                 else:
                     target_task.status = "失败"
+                    hist_status = "failed"
+
+                used_cfg = self._active_batch_config or self.config
+                prof = used_cfg.active_profile()
+                safe_error = sanitize_error_text(result.error, prof.resolved_api_key())
+                target_task.error = safe_error
+                history_payload = {
+                    "title": target_task.title,
+                    "source": target_task.source,
+                    "source_pdf": str(target_task.pdf_path),
+                    "dual_pdf": str(result.dual_pdf) if result.dual_pdf else "",
+                    "mono_pdf": str(result.mono_pdf) if result.mono_pdf else "",
+                    "engine_name": prof.name,
+                    "model_name": "google-free" if prof.engine_type == "google" else prof.model,
+                    "lang_pair": f"{used_cfg.lang_in} -> {used_cfg.lang_out}",
+                    "status": hist_status,
+                    "duration_sec": result.duration_sec if result.duration_sec > 0 else elapsed_fallback,
+                    "error": safe_error,
+                }
 
                 if target_task.bridge_job_id:
                     if result.cancelled:
@@ -1999,6 +2219,12 @@ class MainWindow(QMainWindow):
                             message="翻译失败",
                             error=result.error,
                         )
+        if history_payload is not None and self.history_store is not None:
+            try:
+                self.history_store.add(**history_payload)
+                self._refresh_history_table()
+            except (sqlite3.Error, OSError) as exc:
+                self._append_log(f"[历史] 写入翻译历史失败：{exc}")
         self._refresh_queue_table()
 
     def _on_worker_finished(self) -> None:
@@ -2455,6 +2681,18 @@ class MainWindow(QMainWindow):
         )
         self.btn_toggle_key.setText("隐藏" if checked else "显示")
 
+    def _on_api_key_text_edited(self, text: str) -> None:
+        # 仅更新下拉框当前项的视觉标记，不直接改写共享运行配置，避免运行中队列将新 Key 发往旧地址
+        idx = self.combo_profile.currentIndex()
+        if idx < 0:
+            return
+        prof = self.config.active_profile()
+        if prof.engine_type == "google":
+            return
+        has_key = bool(text.strip()) or bool(prof.api_key_env.strip() and os.environ.get(prof.api_key_env.strip(), "").strip())
+        label = f"{prof.name}  ✓ 已配 Key" if has_key else prof.name
+        self.combo_profile.setItemText(idx, label)
+
     def _on_key_editing_finished(self) -> None:
         # 填完 API Key 后静默自动拉取一次可用模型列表
         if self.edit_prof_key.text().strip() and self.edit_prof_url.text().strip():
@@ -2462,21 +2700,32 @@ class MainWindow(QMainWindow):
 
     def _on_detect_models(self, silent: bool = False) -> None:
         self._save_ui_to_config()
-        profile = self.config.active_profile()
+        profile_snapshot = copy.deepcopy(self.config.active_profile())
+        target_pid = profile_snapshot.id
+        self._models_fetch_seq += 1
+        req_seq = self._models_fetch_seq
         self.btn_detect_models.setEnabled(False)
         self.btn_detect_models.setText("检测中...")
+        if not silent:
+            self.api_status_hint.setStyleSheet("color: #1f6feb; font-size: 12px;")
+            self.api_status_hint.setText("正在向服务商拉取可用模型列表...")
 
         def worker():
-            ok, models, msg = fetch_openai_models(profile)
-            self.models_fetched.emit(ok, models, msg, silent)
+            ok, models, msg = fetch_openai_models(profile_snapshot)
+            self.models_fetched.emit(target_pid, req_seq, ok, models, msg, silent)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_models_fetched(
-        self, ok: bool, models: list, msg: str, silent: bool
+        self, target_pid: str, req_seq: int, ok: bool, models: list, msg: str, silent: bool
     ) -> None:
+        if req_seq != self._models_fetch_seq:
+            return
         self.btn_detect_models.setEnabled(True)
         self.btn_detect_models.setText("自动检测模型")
+        # 防止异步检测期间用户切换了方案导致迟到响应覆盖其他服务商的模型列表
+        if self.config.active_profile_id != target_pid:
+            return
         if ok and models:
             current = self.combo_prof_model.currentText().strip()
             self.combo_prof_model.blockSignals(True)
@@ -2486,7 +2735,6 @@ class MainWindow(QMainWindow):
             if current in models:
                 self.combo_prof_model.setCurrentText(current)
             else:
-                # 优先挑选常见对话模型作为默认选中
                 preferred = next(
                     (
                         m
@@ -2495,9 +2743,18 @@ class MainWindow(QMainWindow):
                             k in m.lower()
                             for k in (
                                 "deepseek-chat",
+                                "deepseek-flash",
+                                "claude-haiku-5",
+                                "gemini-3.8-flash",
                                 "gemini-3.5-flash-lite",
-                                "gemini-3.1-flash-lite",
                                 "qwen-plus",
+                                "qwen3.8-flash",
+                                "kimi-k3",
+                                "glm-5.3-flash",
+                                "glm-4-flash",
+                                "doubao-seed-2",
+                                "hy4-flash",
+                                "gpt-6-luna",
                                 "gpt-4o-mini",
                                 "gpt-4o",
                             )
@@ -2509,21 +2766,27 @@ class MainWindow(QMainWindow):
             self.combo_prof_model.blockSignals(False)
             self._save_ui_to_config()
             self._append_log(f"[模型检测] {msg}")
+            self.api_status_hint.setStyleSheet("color: #15803d; font-size: 12px;")
+            self.api_status_hint.setText(f"{msg}，当前选中：{self.combo_prof_model.currentText()}")
             if not silent:
                 QMessageBox.information(self, "模型检测成功", f"{msg}，已在下拉框中列出。")
         else:
             self._append_log(f"[模型检测] {msg}")
             if not silent:
+                self.api_status_hint.setStyleSheet("color: #b91c1c; font-size: 12px;")
+                self.api_status_hint.setText(msg)
                 QMessageBox.warning(self, "模型检测失败", msg)
 
     def _on_test_api(self) -> None:
         self._save_ui_to_config()
-        profile = self.config.active_profile()
+        profile_snapshot = copy.deepcopy(self.config.active_profile())
         self.btn_test_api.setEnabled(False)
         self.btn_test_api.setText("测试中...")
+        self.api_status_hint.setStyleSheet("color: #1f6feb; font-size: 12px;")
+        self.api_status_hint.setText("正在验证 API Key、余额与模型连通性...")
 
         def worker():
-            ok, msg = test_openai_connection(profile)
+            ok, msg = test_openai_connection(profile_snapshot)
             self.connection_tested.emit(ok, msg)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -2532,13 +2795,246 @@ class MainWindow(QMainWindow):
         self.btn_test_api.setEnabled(True)
         self.btn_test_api.setText("测试接口连通性")
         if ok:
+            self.api_status_hint.setStyleSheet("color: #15803d; font-size: 12px;")
+            self.api_status_hint.setText(msg)
             QMessageBox.information(self, "连通性测试通过", msg)
         else:
+            self.api_status_hint.setStyleSheet("color: #b91c1c; font-size: 12px;")
+            self.api_status_hint.setText(f"测试失败：{msg}")
             QMessageBox.warning(self, "连通性测试失败", msg)
+
+    # ------------------------------------------------------------------
+    # 翻译历史记录管理
+    # ------------------------------------------------------------------
+    def _refresh_history_table(self) -> None:
+        if not hasattr(self, "history_table") or self.history_store is None:
+            return
+        # 刷新前按记录 ID 保存当前选择，防止新记录插入重排后选中行发生偏移
+        prev_selected_ids = {it.id for it in self._selected_history_items()}
+        search_kw = self.edit_history_search.text().strip() if hasattr(self, "edit_history_search") else ""
+        status_filter = (
+            str(self.combo_history_status.currentData() or "all")
+            if hasattr(self, "combo_history_status")
+            else "all"
+        )
+        try:
+            items = self.history_store.list_items(search=search_kw, status_filter=status_filter, limit=500)
+            stats = self.history_store.stats()
+        except (sqlite3.Error, OSError) as exc:
+            self.history_stats_label.setText(f"读取翻译历史失败：{exc}")
+            return
+        self.history_items = items
+        self.history_stats_label.setText(
+            f"共 {stats['total']} 条记录 · 成功 {stats['done']} · 跳过 {stats['skipped']} · 失败/中止 {stats['failed']}（当前显示 {len(items)} 条）"
+        )
+
+        status_label_map = {
+            "done": ("已完成", "#15803d"),
+            "skipped": ("已跳过", "#0369a1"),
+            "failed": ("失败", "#b91c1c"),
+            "cancelled": ("已中止", "#9a3412"),
+        }
+
+        self.history_table.setRowCount(len(items))
+        for row, item in enumerate(items):
+            ts_cell = QTableWidgetItem(item.created_at)
+            ts_cell.setData(Qt.ItemDataRole.UserRole, item.id)
+
+            title_cell = QTableWidgetItem(item.title)
+            title_cell.setToolTip(f"原 PDF：{item.source_pdf}")
+
+            src_cell = QTableWidgetItem(item.source)
+
+            eng_text = f"{item.engine_name} · {item.model_name}" if item.model_name else item.engine_name
+            eng_cell = QTableWidgetItem(eng_text)
+            eng_cell.setToolTip(f"{eng_text}（{item.lang_pair}）")
+
+            st_text, st_color = status_label_map.get(item.status, (item.status, "#334155"))
+            st_cell = QTableWidgetItem(st_text)
+            st_cell.setForeground(QColor(st_color))
+
+            dur_text = f"{item.duration_sec:.1f}s" if item.duration_sec > 0 else "-"
+            dur_cell = QTableWidgetItem(dur_text)
+
+            out_str = item.primary_output_pdf
+            if out_str:
+                out_p = Path(out_str)
+                if out_p.is_file():
+                    out_cell = QTableWidgetItem(out_p.name)
+                    out_cell.setForeground(QColor("#0969da"))
+                    out_cell.setToolTip(f"双击打开：{out_str}")
+                else:
+                    out_cell = QTableWidgetItem(f"{out_p.name}（文件已移走）")
+                    out_cell.setForeground(QColor("#8c959f"))
+                    out_cell.setToolTip(f"文件不存在：{out_str}")
+            elif item.error:
+                out_cell = QTableWidgetItem(item.error)
+                out_cell.setForeground(QColor("#b91c1c"))
+                out_cell.setToolTip(item.error)
+            else:
+                out_cell = QTableWidgetItem("-")
+
+            self.history_table.setItem(row, 0, ts_cell)
+            self.history_table.setItem(row, 1, title_cell)
+            self.history_table.setItem(row, 2, src_cell)
+            self.history_table.setItem(row, 3, eng_cell)
+            self.history_table.setItem(row, 4, st_cell)
+            self.history_table.setItem(row, 5, dur_cell)
+            self.history_table.setItem(row, 6, out_cell)
+
+        if prev_selected_ids:
+            sel_model = self.history_table.selectionModel()
+            if sel_model is not None:
+                from PySide6.QtCore import QItemSelectionModel
+
+                for row, item in enumerate(items):
+                    if item.id in prev_selected_ids:
+                        sel_model.select(
+                            self.history_table.model().index(row, 0),
+                            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+                        )
+
+    def _selected_history_items(self) -> list[TranslationHistoryItem]:
+        if not hasattr(self, "history_table"):
+            return []
+        sel_model = self.history_table.selectionModel()
+        if sel_model is None:
+            return []
+        rows = sorted({idx.row() for idx in sel_model.selectedRows()})
+        return [self.history_items[r] for r in rows if 0 <= r < len(self.history_items)]
+
+    def _on_history_double_clicked(self, row: int, col: int) -> None:
+        if not (0 <= row < len(self.history_items)):
+            return
+        item = self.history_items[row]
+        if col == 1:
+            src_p = Path(item.source_pdf)
+            if src_p.is_file():
+                open_path_in_os(src_p)
+            else:
+                QMessageBox.information(self, "提示", f"原 PDF 文件不存在或已移动：\n{item.source_pdf}")
+            return
+        out_str = item.primary_output_pdf
+        if out_str and Path(out_str).is_file():
+            open_path_in_os(Path(out_str))
+        elif item.source_pdf and Path(item.source_pdf).is_file():
+            open_path_in_os(Path(item.source_pdf))
+        else:
+            QMessageBox.information(self, "提示", "该记录对应的译文和原文件均不在原路径。")
+
+    def _on_history_open_output(self, items: list[TranslationHistoryItem] | None = None) -> None:
+        selected = items if items is not None else self._selected_history_items()
+        if not selected:
+            QMessageBox.information(self, "提示", "请先选中一条历史记录。")
+            return
+        item = selected[0]
+        out_str = item.primary_output_pdf
+        if out_str and Path(out_str).is_file():
+            open_path_in_os(Path(out_str))
+        else:
+            QMessageBox.warning(self, "文件不存在", f"译文文件不存在或已被移动：\n{out_str or '（无输出文件）'}")
+
+    def _on_history_open_folder(self, items: list[TranslationHistoryItem] | None = None) -> None:
+        selected = items if items is not None else self._selected_history_items()
+        if not selected:
+            QMessageBox.information(self, "提示", "请先选中一条历史记录。")
+            return
+        item = selected[0]
+        for cand in (item.primary_output_pdf, item.source_pdf):
+            if cand:
+                parent = Path(cand).parent
+                if parent.is_dir():
+                    open_path_in_os(parent)
+                    return
+        QMessageBox.warning(self, "目录不存在", "未找到原文件或译文所在目录。")
+
+    def _on_history_requeue(self, items: list[TranslationHistoryItem] | None = None) -> None:
+        selected = items if items is not None else self._selected_history_items()
+        if not selected:
+            QMessageBox.information(self, "提示", "请先选中要重新翻译的历史记录。")
+            return
+        valid_items = [it for it in selected if it.source_pdf and Path(it.source_pdf).is_file()]
+        if not valid_items:
+            QMessageBox.warning(self, "源文件缺失", "所选记录的原 PDF 文件已不存在，无法重新入队。")
+            return
+        added = 0
+        for it in valid_items:
+            if self._enqueue_pdf(Path(it.source_pdf), title=it.title, source="历史重翻"):
+                added += 1
+        self.tabs.setCurrentIndex(0)
+        if added > 0:
+            self.status_bar.showMessage(f"已将 {added} 篇论文重新加入翻译队列", 4000)
+        else:
+            self.status_bar.showMessage("所选论文已在当前等待队列中", 4000)
+
+    def _on_history_delete_selected(self, target_ids: list[int] | None = None) -> None:
+        if self.history_store is None:
+            return
+        ids = target_ids if target_ids is not None else [it.id for it in self._selected_history_items()]
+        if not ids:
+            return
+        self.history_store.delete_many(ids)
+        self._refresh_history_table()
+        self.status_bar.showMessage(f"已删除 {len(ids)} 条翻译历史（不删除磁盘上的 PDF 文件）", 4000)
+
+    def _on_history_clear_failed(self) -> None:
+        if self.history_store is None:
+            return
+        removed = self.history_store.clear_failed()
+        self._refresh_history_table()
+        self.status_bar.showMessage(f"已清理 {removed} 条失败/中止记录", 4000)
+
+    def _on_history_clear_all(self) -> None:
+        if self.history_store is None:
+            return
+        reply = QMessageBox.question(
+            self,
+            "清空翻译历史",
+            "确定清空全部翻译历史记录吗？（仅清除列表记录，不会删除已生成的 PDF 文件）",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.history_store.clear_all()
+        self._refresh_history_table()
+
+    def _on_history_context_menu(self, pos) -> None:
+        if self.history_store is None:
+            return
+        # 弹出菜单时锁定目标记录 ID，防止菜单打开期间新任务完成刷新表格导致误操作其他记录
+        captured_ids = [it.id for it in self._selected_history_items()]
+        if not captured_ids:
+            return
+        menu = QMenu(self)
+        act_open_out = menu.addAction("打开双语/单语译文")
+        act_open_src = menu.addAction("打开原版 PDF")
+        act_open_dir = menu.addAction("打开所在目录")
+        menu.addSeparator()
+        act_requeue = menu.addAction("重新加入翻译队列")
+        act_del = menu.addAction("删除选中记录")
+        chosen = menu.exec(self.history_table.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        target_items = self.history_store.get_by_ids(captured_ids)
+        if not target_items:
+            return
+        if chosen == act_open_out:
+            self._on_history_open_output(target_items)
+        elif chosen == act_open_src:
+            it = target_items[0]
+            if it.source_pdf and Path(it.source_pdf).is_file():
+                open_path_in_os(Path(it.source_pdf))
+            else:
+                QMessageBox.warning(self, "文件不存在", f"原 PDF 文件不存在：\n{it.source_pdf}")
+        elif chosen == act_open_dir:
+            self._on_history_open_folder(target_items)
+        elif chosen == act_requeue:
+            self._on_history_requeue(target_items)
+        elif chosen == act_del:
+            self._on_history_delete_selected(captured_ids)
 
     def _on_save_settings_clicked(self) -> None:
         self._save_ui_to_config()
-        QMessageBox.information(self, "已保存", f"配置已保存到：\n{DEFAULT_CONFIG_PATH}")
+        QMessageBox.information(self, "已保存", f"配置已保存到：\n{get_default_config_path()}")
 
     # ------------------------------------------------------------------
     # 在线检查更新与静默升级
