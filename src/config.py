@@ -175,7 +175,7 @@ def get_default_data_dir() -> Path:
     return fallback
 
 
-APP_VERSION = "1.5.4"
+APP_VERSION = "1.5.5"
 GITHUB_REPO = "876679875/PaperTranslator"
 # 仅在打包底层依赖（PySide6 / babeldoc / rapidocr / 预置模型缓存 / 增量布局）变化时递增，用于区分轻量增量更新与完整安装包升级
 RUNTIME_REVISION = 3

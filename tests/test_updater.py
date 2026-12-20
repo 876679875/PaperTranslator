@@ -514,3 +514,50 @@ def test_safe_glossary_filename_validation() -> None:
     assert MainWindow._validate_safe_glossary_filename(r"a\b") is None
     assert MainWindow._validate_safe_glossary_filename("CON") is None
     assert MainWindow._validate_safe_glossary_filename("C:test") is None
+
+
+def test_check_for_updates_concurrent_race_ignores_slow_raw(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time as _time
+
+    release_evt = threading.Event()
+    fake_manifest = {
+        "version": "1.5.5",
+        "tag": "v1.5.5",
+        "runtime_revision": 3,
+        "notes": "fast check",
+        "installer": {
+            "name": "PaperTranslator-v1.5.5-Setup.exe",
+            "url": f"https://github.com/{REPO}/releases/download/v1.5.5/PaperTranslator-v1.5.5-Setup.exe",
+            "sha256": FAKE_SHA_SETUP,
+            "size": 10000,
+        },
+        "patch": {
+            "name": "PaperTranslator-v1.5.5-Update.exe",
+            "url": f"https://github.com/{REPO}/releases/download/v1.5.5/PaperTranslator-v1.5.5-Update.exe",
+            "sha256": FAKE_SHA_PATCH,
+            "size": 2000,
+        },
+    }
+
+    def fake_fetch(url: str, timeout=(3.0, 5.0)):
+        if "raw.githubusercontent.com" in url:
+            release_evt.wait(timeout=3.0)
+            raise TimeoutError("slow raw")
+        return fake_manifest
+
+    monkeypatch.setattr(updater, "_fetch_json", fake_fetch)
+    t0 = _time.monotonic()
+    try:
+        res = updater.check_for_updates(
+            current_version="1.5.4",
+            current_runtime_revision=3,
+            repo=REPO,
+            force_api_verify=True,
+        )
+        dt = _time.monotonic() - t0
+    finally:
+        release_evt.set()
+
+    assert res.has_update is True
+    assert res.latest is not None and res.latest.version == "1.5.5"
+    assert dt < 1.0

@@ -147,8 +147,8 @@ uv run pytest tests/ -k "not bridge_server and not mock_server" -v
 1. 同步更新 `src/config.py`（`APP_VERSION`）、`pyproject.toml`、`version_info.txt` 中的版本号，并在下方 `## 更新日志` 补写 `### vX.Y.Z` 条目（若底层依赖或内置模型变化，同步递增 `RUNTIME_REVISION`）。
 2. 提交推送至 `main` 后打标签推送：
    ```powershell
-   git tag -a v1.5.4 -m "PaperTranslator v1.5.4"
-   git push origin v1.5.4
+   git tag -a v1.5.5 -m "PaperTranslator v1.5.5"
+   git push origin v1.5.5
    ```
 3. GitHub Actions（`windows-latest`）会自动完成单测、重建 Zotero XPI、拉取离线 RapidOCR 模型与 12 套中英文字体、通过 Inno Setup 6 编译 `Setup.exe` 与 `Update.exe`、发布 GitHub Release、回写 `latest.json` 到 `main` 分支并刷新 jsDelivr 缓存。
 
@@ -156,7 +156,7 @@ uv run pytest tests/ -k "not bridge_server and not mock_server" -v
 安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（`winget install JRSoftware.InnoSetup`）后运行：
 
 ```powershell
-uv run python build_release.py --version 1.5.4 --update-manifest
+uv run python build_release.py --version 1.5.5 --update-manifest
 ```
 
 若仅需生成本地免安装压缩包，可追加 `--portable-zip` 参数。
@@ -164,6 +164,11 @@ uv run python build_release.py --version 1.5.4 --update-manifest
 ---
 
 ## 更新日志
+
+### v1.5.5
+
+- **检查更新提速至 0.2~2 秒（告别 30+ 秒卡顿）**：
+  - 将检查更新改为多官方受信任节点并发竞速（`cdn.jsdelivr.net`、`raw.githubusercontent.com`、`api.github.com`）并收紧单连接超时与总墙钟上限，彻底避免直连 `raw.githubusercontent.com` 多 IP 累加超时拖慢几十秒；全程不降低官方源安全校验等级。
 
 ### v1.5.4
 

@@ -3,7 +3,7 @@
 ; 用户配置与术语表固定保存在 %LOCALAPPDATA%\PaperTranslator，覆盖安装绝不丢失个人数据。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.4"
+  #define MyAppVersion "1.5.5"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\科研论文双语翻译工具"

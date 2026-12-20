@@ -628,7 +628,12 @@ def _is_trusted_metadata_url(url: str) -> bool:
     return parsed.scheme == "https" and (parsed.hostname or "").lower() in _TRUSTED_METADATA_HOSTS
 
 
-def _safe_metadata_get(url: str, *, headers: dict[str, str], timeout: float = 8.0) -> requests.Response:
+def _safe_metadata_get(
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: float | tuple[float, float] = (3.0, 5.0),
+) -> requests.Response:
     """手动校验每一跳重定向目标，仅允许受信任 HTTPS 官方元数据主机。"""
     current_url = url
     for _ in range(5):
@@ -650,7 +655,7 @@ def _safe_metadata_get(url: str, *, headers: dict[str, str], timeout: float = 8.
     raise RuntimeError("元数据请求重定向次数过多")
 
 
-def _fetch_json(url: str, timeout: float = 8.0) -> dict:
+def _fetch_json(url: str, timeout: float | tuple[float, float] = (3.0, 5.0)) -> dict:
     resp = _safe_metadata_get(
         url,
         headers={
@@ -678,7 +683,7 @@ def check_for_updates(
     force_api_verify: bool = False,
     cancel_event: threading.Event | None = None,
 ) -> UpdateCheckResult:
-    """检查最新版本：优先直连实时 GitHub 源，国内不可达时回退 jsDelivr CDN，并防范过期缓存屏蔽新版。"""
+    """并发竞速检查最新版本：同时请求官方实时源与 jsDelivr CDN，彻底避免单节点多 IP 超时卡死几十秒。"""
     del github_mirror  # 元数据与 SHA-256 严格禁走第三方代理，仅下载大文件时使用镜像
     errors: list[str] = []
     candidates_found: list[UpdateInfo] = []
@@ -686,47 +691,43 @@ def check_for_updates(
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("已取消检查更新")
 
+    req_timeout = (min(3.0, float(timeout)), min(5.0, float(timeout)))
+    wall_deadline = time.monotonic() + max(float(timeout), 6.0)
     cache_bust = int(time.time())
-    manifest_sources: list[tuple[str, str]] = [
-        ("github-raw", f"https://raw.githubusercontent.com/{repo}/main/latest.json?_t={cache_bust}"),
-        ("jsdelivr", f"https://cdn.jsdelivr.net/gh/{repo}@main/latest.json"),
-    ]
+    raw_url = f"https://raw.githubusercontent.com/{repo}/main/latest.json?_t={cache_bust}"
+    cdn_url = f"https://cdn.jsdelivr.net/gh/{repo}@main/latest.json"
+    api_url = f"https://api.github.com/repos/{repo}/releases/latest"
 
-    for src_name, url in manifest_sources:
-        if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("已取消检查更新")
+    state_lock = threading.Lock()
+    cdn_same_or_older_ready = threading.Event()
+
+    def _query_manifest(src_name: str, url: str) -> tuple[str, UpdateInfo | None, str]:
         try:
-            payload = _fetch_json(url, timeout=timeout)
+            payload = _fetch_json(url, timeout=req_timeout)
             info = parse_manifest(
                 payload,
                 repo=repo,
                 current_runtime_revision=current_runtime_revision,
                 source=src_name,
             )
-            if info is not None:
-                candidates_found.append(info)
-                if src_name == "github-raw" or is_newer_version(info.version, current_version):
-                    break
-            else:
-                errors.append(f"{url}: 清单版本、资产地址或 SHA-256 摘要无效")
+            if info is None:
+                return (src_name, None, f"{url}: 清单版本、资产地址或 SHA-256 摘要无效")
+            return (src_name, info, "")
         except Exception as exc:
-            errors.append(f"{url}: {exc}")
+            return (src_name, None, f"{url}: {exc}")
 
-    best_so_far = (
-        max(candidates_found, key=lambda x: parse_version(x.version))
-        if candidates_found
-        else None
-    )
-    need_api_check = (
-        best_so_far is None
-        or (best_so_far.source == "jsdelivr" and not is_newer_version(best_so_far.version, current_version))
-        or (force_api_verify and not is_newer_version(best_so_far.version, current_version))
-    )
-
-    if need_api_check and (cancel_event is None or not cancel_event.is_set()):
-        api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    def _query_github_api() -> tuple[str, UpdateInfo | None, str]:
         try:
-            payload = _fetch_json(api_url, timeout=timeout)
+            payload = _fetch_json(api_url, timeout=req_timeout)
+            tag_ver = normalize_version(str(payload.get("tag_name") or ""))
+            # 若 CDN 已拿到同版本且官方 API 确认不比本地更新，则免去多余的 SHA256SUMS 请求
+            if (
+                is_valid_version(tag_ver)
+                and not is_newer_version(tag_ver, current_version)
+                and cdn_same_or_older_ready.is_set()
+            ):
+                return ("github-api-confirmed", None, "")
+
             sha_map: dict[str, str] = {}
             for item in payload.get("assets") or []:
                 if (
@@ -739,7 +740,7 @@ def check_for_updates(
                         r = _safe_metadata_get(
                             sum_url,
                             headers={"User-Agent": _USER_AGENT},
-                            timeout=timeout,
+                            timeout=req_timeout,
                         )
                         if r.status_code == 200:
                             parsed_map = parse_sha256_sums(r.text)
@@ -753,10 +754,62 @@ def check_for_updates(
                 sha256_map=sha_map,
                 current_runtime_revision=current_runtime_revision,
             )
-            if api_info is not None:
-                candidates_found.append(api_info)
+            if api_info is None:
+                return ("github-api", None, f"{api_url}: 发布资产缺少有效 SHA-256 校验信息")
+            return ("github-api", api_info, "")
         except Exception as exc:
-            errors.append(f"{api_url}: {exc}")
+            return ("github-api", None, f"{api_url}: {exc}")
+
+    pool = ThreadPoolExecutor(max_workers=3)
+    pending: set = set()
+    api_submitted = False
+    try:
+        pending.add(pool.submit(_query_manifest, "jsdelivr", cdn_url))
+        pending.add(pool.submit(_query_manifest, "github-raw", raw_url))
+        if force_api_verify:
+            pending.add(pool.submit(_query_github_api))
+            api_submitted = True
+
+        authoritative_done = False
+        while pending:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("已取消检查更新")
+            remaining_sec = wall_deadline - time.monotonic()
+            if remaining_sec <= 0:
+                break
+            done, pending = wait(
+                pending,
+                timeout=min(0.15, remaining_sec),
+                return_when=FIRST_COMPLETED,
+            )
+            for fut in done:
+                src_name, info, err = fut.result()
+                if err:
+                    errors.append(err)
+                if src_name == "github-api-confirmed":
+                    authoritative_done = True
+                    continue
+                if info is not None:
+                    with state_lock:
+                        candidates_found.append(info)
+                    if is_newer_version(info.version, current_version):
+                        authoritative_done = True
+                    elif src_name in ("github-raw", "github-api"):
+                        authoritative_done = True
+                    elif src_name == "jsdelivr":
+                        cdn_same_or_older_ready.set()
+                        if not api_submitted:
+                            pending.add(pool.submit(_query_github_api))
+                            api_submitted = True
+                elif not pending and not candidates_found and not api_submitted:
+                    pending.add(pool.submit(_query_github_api))
+                    api_submitted = True
+
+            if authoritative_done:
+                break
+    finally:
+        # 后台慢连接线程（如多 IP 超时的 github-raw）绝不阻塞检查更新返回
+        pool.shutdown(wait=False, cancel_futures=True)
 
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("已取消检查更新")

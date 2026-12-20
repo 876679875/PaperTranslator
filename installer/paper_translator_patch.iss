@@ -2,7 +2,7 @@
 ; 与完整包一致使用管理员权限，自动定位已安装的 PaperTranslator 目录并仅覆盖 _internal\app_code 业务代码（包体约 1.2 MB）。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.4"
+  #define MyAppVersion "1.5.5"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\科研论文双语翻译工具"
