@@ -3,10 +3,10 @@
 ; 用户配置与术语表固定保存在 %LOCALAPPDATA%\PaperTranslator，覆盖安装绝不丢失个人数据。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.5"
+  #define MyAppVersion "1.5.6"
 #endif
 #ifndef SourceDistDir
-  #define SourceDistDir "..\dist\科研论文双语翻译工具"
+  #error Run build_release.py to supply the clean staging directory via SourceDistDir.
 #endif
 #ifndef OutputDir
   #define OutputDir "..\release_out"
@@ -54,48 +54,126 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 
 [Files]
 ; 程序本体、运行库与只读预置缓存（严格排除任何用户私有 data\config.json）
-Source: "{#SourceDistDir}\*"; DestDir: "{app}"; Excludes: "data\config.json,data\logs\*,data\logs,data\updates\*,data\updates"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDistDir}\*"; DestDir: "{app}"; Excludes: "data\config.json,data\history.db*,data\*.corrupt*,data\*.log,data\engine_home\*,data\engine_home,data\logs\*,data\logs,data\updates\*,data\updates"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Check: RuntimeComplete; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 var
   BackedUpInternalDir: String;
   TargetInternalDir: String;
+  InstallSucceeded: Boolean;
+
+function UnusedSibling(const Prefix: String): String;
+var
+  Base: String;
+  Counter: Integer;
+begin
+  Base := Prefix + GetDateTimeString('yyyymmddhhnnss', #0, #0) + '.';
+  Counter := 0;
+  repeat
+    Result := Base + IntToStr(Counter);
+    Counter := Counter + 1;
+  until (not DirExists(Result)) and (not FileExists(Result));
+end;
+
+procedure StopInstall(const Reason: String);
+begin
+  Log(Reason);
+  SuppressibleMsgBox(Reason, mbError, MB_OK, IDOK);
+  Abort;
+end;
+
+function RuntimeComplete: Boolean;
+var
+  InternalDir: String;
+begin
+  InternalDir := ExpandConstant('{app}\_internal');
+  Result :=
+    FileExists(ExpandConstant('{app}\{#MyAppExeName}')) and
+    FileExists(InternalDir + '\pbt_worker.exe') and
+    FileExists(InternalDir + '\build_meta.json') and
+    (GetIniString('Runtime', 'AppVersion', '', InternalDir + '\runtime_meta.ini') = '{#MyAppVersion}');
+  // 编译时从 staging 生成逐模块检查，避免用户跳过某个文件后误删可用备份。
+#define ModuleHandle
+#define ModuleFound
+#define ModuleMask SourceDistDir + "\_internal\app_code\*.py"
+#sub CheckModule
+  if not FileExists(InternalDir + '\app_code\{#StringChange(FindGetFileName(ModuleHandle), "'", "''")}') then
+    Result := False;
+#endsub
+#for {ModuleHandle = ModuleFound = FindFirst(ModuleMask, faReadOnly | faArchive); ModuleFound; ModuleFound = FindNext(ModuleHandle)} CheckModule
+#if ModuleHandle
+  #call FindClose(ModuleHandle)
+#else
+  #error Missing app_code modules in staging.
+#endif
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if not RuntimeComplete then
+    Result := 1;
+end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  AppDir, ExeFile, LegacyRootWorker: String;
+  AppDir, BackupDir, LegacyRootWorker: String;
 begin
   AppDir := ExpandConstant('{app}');
-  ExeFile := AddBackslash(AppDir) + '{#MyAppExeName}';
-  TargetInternalDir := AddBackslash(AppDir) + '_internal';
-
   if CurStep = ssInstall then
   begin
-    BackedUpInternalDir := '';
-    // 仅当目标目录确认属于本产品安装目录时，才将旧 _internal 安全改名暂存，防止安装中断导致旧版损坏或误删其他应用目录
-    if FileExists(ExeFile) and DirExists(TargetInternalDir) then
+    InstallSucceeded := False;
+    TargetInternalDir := AddBackslash(AppDir) + '_internal';
+    if DirExists(TargetInternalDir) then
     begin
-      BackedUpInternalDir := AddBackslash(AppDir) + '_internal.old_backup';
-      if DirExists(BackedUpInternalDir) then
-        DelTree(BackedUpInternalDir, True, True, True);
-      if not RenameFile(TargetInternalDir, BackedUpInternalDir) then
-        BackedUpInternalDir := '';
+      if not FileExists(AddBackslash(AppDir) + '{#MyAppExeName}') then
+        StopInstall('Unknown _internal directory. Please select an empty installation directory.');
+      BackupDir := UnusedSibling(TargetInternalDir + '.old_backup.');
+      if not RenameFile(TargetInternalDir, BackupDir) then
+        StopInstall('Cannot back up the existing runtime. Close PaperTranslator and retry.');
+      // 只登记本次确实移动成功的目录，不接管历史备份。
+      BackedUpInternalDir := BackupDir;
     end;
   end
-  else if CurStep = ssPostInstall then
+  else if CurStep = ssDone then
   begin
-    // 新版文件已完整写入成功后再删除旧运行库备份与旧版根目录 pbt_worker.exe
+    InstallSucceeded := RuntimeComplete;
+    if not InstallSucceeded then
+    begin
+      Log('New runtime incomplete. Retaining the previous runtime.');
+      Exit;
+    end;
     if (BackedUpInternalDir <> '') and DirExists(BackedUpInternalDir) then
       DelTree(BackedUpInternalDir, True, True, True);
     LegacyRootWorker := AddBackslash(AppDir) + 'pbt_worker.exe';
     if FileExists(LegacyRootWorker) then
       DeleteFile(LegacyRootWorker);
   end;
+end;
+
+procedure DeinitializeSetup;
+var
+  PartialDir: String;
+begin
+  if InstallSucceeded or (BackedUpInternalDir = '') or (not DirExists(BackedUpInternalDir)) then
+    Exit;
+  // 先整体移走未完成的目录，禁止将旧文件合并进残缺的新运行库。
+  if DirExists(TargetInternalDir) then
+  begin
+    PartialDir := UnusedSibling(TargetInternalDir + '.incomplete.');
+    if not RenameFile(TargetInternalDir, PartialDir) then
+    begin
+      Log('Cannot move incomplete runtime. Backup retained at ' + BackedUpInternalDir);
+      Exit;
+    end;
+  end;
+  if not RenameFile(BackedUpInternalDir, TargetInternalDir) then
+    Log('Cannot restore runtime. Backup retained at ' + BackedUpInternalDir);
 end;

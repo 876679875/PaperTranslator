@@ -16,6 +16,9 @@ import threading
 import time
 import unicodedata
 from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+from glossary import load_glossary_csv, normalize_babeldoc_lang
 
 EVENT_PREFIX = "@@PBT_EVENT@@"
 
@@ -35,21 +38,6 @@ BUNDLED_CN_EN_FONTS: set[str] = {
     "NotoSerif-BoldItalic.ttf",
 }
 
-_LANG_NORMALIZE_MAP = {
-    "zh": "zh-CN",
-    "zh-cn": "zh-CN",
-    "zh-hans": "zh-CN",
-    "zh-tw": "zh-TW",
-    "zh-hant": "zh-TW",
-    "zh-hk": "zh-HK",
-    "ja": "ja",
-    "jp": "ja",
-    "ko": "ko-KR",
-    "kr": "ko-KR",
-    "en": "en",
-}
-
-
 _EMIT_LOCK = threading.Lock()
 
 
@@ -57,11 +45,6 @@ def _emit(payload: dict) -> None:
     line = EVENT_PREFIX + json.dumps(payload, ensure_ascii=True)
     with _EMIT_LOCK:
         print(line, flush=True)
-
-
-def normalize_babeldoc_lang(code: str) -> str:
-    raw = (code or "").strip()
-    return _LANG_NORMALIZE_MAP.get(raw.lower(), raw or "zh-CN")
 
 
 def _trim_cn_en_font_families() -> None:
@@ -108,14 +91,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--split-short-lines", action="store_true")
     p.add_argument("--disable-rich-text-translate", action="store_true")
     p.add_argument("--translate-references", action="store_true")
-    p.add_argument("--glossaries", default="")
+    p.add_argument("--glossary", action="append", default=[])
+    p.add_argument("--glossaries", default="")  # 兼容旧版以逗号分隔的参数
     p.add_argument("--custom-system-prompt", default="")
     p.add_argument("--watermark-output-mode", default="no_watermark")
     return p
 
 
 _PLACEHOLDER_TOKEN_RE = re.compile(r"\{\s*v\s*\d+\s*\}|</?style[^>]*>|</?b\d*>", re.IGNORECASE)
-_READABLE_CHAR_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
 
@@ -207,7 +190,9 @@ def _classify_fatal_api_error(exc: Exception) -> str | None:
     return None
 
 
-_DOI_URL_RE = re.compile(r"(?:https?://doi\.org/|doi\s*[:：]\s*10\.|10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", re.IGNORECASE)
+_DOI_URL_RE = re.compile(
+    r"(?:https?://(?:dx\.)?doi\.org/|doi\s*[:：]\s*)?\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", re.I
+)
 _YEAR_RE = re.compile(r"\b(?:19\d{2}|20[0-2]\d)\b")
 _JOURNAL_VOL_PAGE_RE = re.compile(r"\b(?:19\d{2}|20[0-2]\d)\s*;\s*\d+(?:\s*\([^)]+\))?\s*:\s*\d+")
 _AUTHOR_NAME_INITIAL_PART = (
@@ -246,7 +231,7 @@ _RUNNING_JOURNAL_VOL_PP_RE = re.compile(
     re.IGNORECASE,
 )
 _RUNNING_AUTHOR_HEADER_RE = re.compile(
-    r"^\s*(?:\d{1,5}\s+)?"
+    r"^\s*(?=.*(?:\d|\b[A-Z]\.|\bet\s+al\.))(?:\d{1,5}\s+)?"
     r"(?:(?:[A-Z]\.\s*){0,3}[A-Z][A-Za-zÀ-ÿ'\-]{1,28}"
     r"(?:\s+et\s+al\.|\s+(?:and|&)\s+(?:[A-Z]\.\s*){0,3}[A-Z][A-Za-zÀ-ÿ'\-]{1,28}))"
     r"(?:\s+\d{1,5})?\s*$"
@@ -290,8 +275,11 @@ def _normalize_running_header_template(text: str) -> str:
 class _PdfReferenceIndex:
     """基于 PyMuPDF 坐标感知预扫描的参考文献区指纹库与重复页眉模板集。"""
 
-    def __init__(self, ref_blob: str = "", repeated_headers: set[str] | None = None) -> None:
+    def __init__(
+        self, ref_blob: str = "", repeated_headers: set[str] | None = None, ref_lines: set[str] | None = None
+    ) -> None:
         self.ref_blob = ref_blob
+        self.ref_lines = ref_lines or set()
         self.repeated_headers: set[str] = repeated_headers or set()
 
     def matches_header(self, text: str) -> bool:
@@ -317,15 +305,44 @@ class _PdfReferenceIndex:
         if len(norm) < 18:
             return False
         if len(norm) <= 45:
-            return norm in self.ref_blob
+            if norm in self.ref_lines:
+                return True
+            has_signal = (
+                re.match(r"^(?:\[\d+\]|\d+\.|\{\s*v\s*\d+\s*\})", raw)
+                or _YEAR_RE.search(raw)
+                or _REF_SINGLE_HEAD_RE.match(raw)
+                or _REF_SIGNAL_RE.search(raw)
+                or _DOI_URL_RE.search(raw)
+            )
+            return bool(has_signal and norm in self.ref_blob)
 
+        if norm in self.ref_blob:
+            return True
         win = 22
         step = max(14, (len(norm) - win) // 35)
         positions = list(range(0, len(norm) - win + 1, step))
         if positions[-1] != len(norm) - win:
             positions.append(len(norm) - win)
-        hits = sum(1 for pos in positions if norm[pos : pos + win] in self.ref_blob)
-        return (hits / len(positions)) >= 0.65
+        # 允许占位符、断行带来的局部位移，但不把远隔或逆序的片段拼成一条引文。
+        required = (65 * len(positions) + 99) // 100
+        drift = max(12, min(120, len(norm) // 5))
+        for i, start in enumerate(positions[:len(positions) - required + 1]):
+            anchor = norm[start:start + win]
+            first = self.ref_blob.find(anchor)
+            while first >= 0:
+                hits, prev = 1, first
+                for pos in positions[i + 1:]:
+                    expected = first + pos - start
+                    loc = self.ref_blob.find(
+                        norm[pos:pos + win], max(prev + 1, expected - drift), expected + drift + win
+                    )
+                    if loc >= 0:
+                        prev = loc
+                        hits += 1
+                        if hits >= required:
+                            return True
+                first = self.ref_blob.find(anchor, first + 1)
+        return False
 
 
 _ACTIVE_REF_INDEX: _PdfReferenceIndex = _PdfReferenceIndex()
@@ -336,103 +353,93 @@ def _set_active_reference_index(index: _PdfReferenceIndex | None) -> None:
     _ACTIVE_REF_INDEX = index or _PdfReferenceIndex()
 
 
+_TextBlock = tuple[float, float, float, float, str]
+
+
+def _reading_order(blocks: list[_TextBlock], width: float) -> list[_TextBlock]:
+    """每个通栏块结束一个分区。区内按左栏、右栏分别自上而下读取。"""
+    ordered: list[_TextBlock] = []
+    left: list[_TextBlock] = []
+    right: list[_TextBlock] = []
+    for block in sorted(blocks, key=lambda b: (b[1], b[0])):
+        x0, _, x1, _, text = block
+        wide = x0 < width * 0.35 and x1 > width * 0.65
+        centered_heading = x0 < width / 2 < x1 and _REF_SECTION_HEADING_RE.match(text)
+        if wide or centered_heading:
+            ordered.extend(left)
+            ordered.extend(right)
+            left.clear()
+            right.clear()
+            ordered.append(block)
+        elif (x0 + x1) / 2 < width / 2:
+            left.append(block)
+        else:
+            right.append(block)
+    return ordered + left + right
+
+
+def _margin_template(block: _TextBlock, height: float) -> str:
+    _, y0, _, y1, text = block
+    if (y1 <= height * 0.085 or y0 >= height * 0.915) and len(text) <= 160 and text.count("\n") <= 1:
+        if not any(_REF_SECTION_HEADING_RE.match(line.strip()) for line in text.splitlines()):
+            return _normalize_running_header_template(text)
+    return ""
+
+
 def _build_pdf_reference_index(pdf_path: Path) -> _PdfReferenceIndex:
-    """使用 PyMuPDF 坐标感知地预扫描 PDF 的参考文献区（精确适配双栏）与跨页重复页眉。"""
+    """先确定跨页重复页眉，再按显示坐标与分栏阅读顺序收集参考文献。"""
+    pages: list[tuple[float, float, list[_TextBlock]]] = []
+    header_pages: dict[str, set[int]] = {}
     try:
         import pymupdf
-    except Exception:
-        return _PdfReferenceIndex()
 
-    ref_chunks: list[str] = []
-    header_page_counts: dict[str, set[int]] = {}
-
-    try:
         with pymupdf.open(str(pdf_path)) as doc:
-            page_count = len(doc)
-            if page_count <= 0:
-                return _PdfReferenceIndex()
-
-            in_references = False
-            stopped_after_refs = False
-            # 论文 >= 4 页时跳过第 1 页搜索 References 标题，避免目录页误触发
-            min_ref_page = 1 if page_count >= 4 else 0
-
-            for pno in range(page_count):
-                page = doc[pno]
-                w = float(page.rect.width or 1.0)
-                h = float(page.rect.height or 1.0)
-                raw_blocks = page.get_text("blocks") or []
-
-                body_blocks: list[tuple[float, float, float, float, str]] = []
-                for blk in raw_blocks:
-                    if len(blk) < 7 or blk[6] != 0:
+            for pno, page in enumerate(doc):
+                width, height = page.rect.width, page.rect.height
+                blocks = []
+                rotation = page.rotation_matrix
+                for raw in page.get_text("blocks"):
+                    if len(raw) < 7 or raw[6] != 0 or not raw[4].strip():
                         continue
-                    x0, y0, x1, y1 = float(blk[0]), float(blk[1]), float(blk[2]), float(blk[3])
-                    txt = str(blk[4] or "").strip()
-                    if not txt:
-                        continue
-
-                    # 收集页面极顶/极底的单行页眉/页脚模板（需在 >= 2 页出现才生效）
-                    if (y1 <= h * 0.085 or y0 >= h * 0.915) and len(txt) <= 160 and txt.count("\n") <= 1:
-                        single_line = " ".join(txt.splitlines()).strip()
-                        tmpl = _normalize_running_header_template(single_line)
-                        if len(tmpl) >= 6:
-                            header_page_counts.setdefault(tmpl, set()).add(pno)
-                        continue
-
-                    body_blocks.append((x0, y0, x1, y1, txt))
-
-                if stopped_after_refs or not body_blocks:
-                    continue
-
-                # 双栏感知排序：若左右半区均有窄块，按左栏上->下、右栏上->下排列，通栏块插在前面
-                left_cnt = sum(1 for x0, _y0, x1, _y1, _t in body_blocks if x1 <= w * 0.55)
-                right_cnt = sum(1 for x0, _y0, x1, _y1, _t in body_blocks if x0 >= w * 0.45)
-                is_two_col = left_cnt >= 2 and right_cnt >= 2
-
-                def _reading_key(item: tuple[float, float, float, float, str]) -> tuple[int, float, float]:
-                    x0, y0, x1, _y1, _t = item
-                    if not is_two_col:
-                        return (0, y0, x0)
-                    # 通栏宽块按上/下位置归位
-                    if x0 < w * 0.35 and x1 > w * 0.65:
-                        return (0 if y0 < h * 0.45 else 3, y0, x0)
-                    col = 1 if (x0 + x1) * 0.5 < w * 0.5 else 2
-                    return (col, y0, x0)
-
-                ordered_blocks = sorted(body_blocks, key=_reading_key)
-
-                for _x0, _y0, _x1, _y1, txt in ordered_blocks:
-                    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
-                    if not lines:
-                        continue
-
-                    if not in_references:
-                        if pno < min_ref_page:
-                            continue
-                        # 检查整个块或首行是否为 References 标题（处理标题与第 1 条引文粘在同块的情况）
-                        heading_idx = next(
-                            (i for i, ln in enumerate(lines[:3]) if _REF_SECTION_HEADING_RE.match(ln)),
-                            None,
-                        )
-                        if heading_idx is not None:
-                            in_references = True
-                            trailing = "\n".join(lines[heading_idx + 1 :]).strip()
-                            if trailing:
-                                ref_chunks.append(trailing)
-                        continue
-
-                    # 已处于参考文献区：若遇到 Appendix / Author biography 等后续章节则立即停止
-                    if len(lines[0]) <= 60 and _POST_REF_SECTION_HEADING_RE.match(lines[0]):
-                        stopped_after_refs = True
-                        break
-                    ref_chunks.append(txt)
+                    rect = pymupdf.Rect(raw[:4]) * rotation
+                    block = (rect.x0, rect.y0, rect.x1, rect.y1, raw[4].strip())
+                    blocks.append(block)
+                    template = _margin_template(block, height)
+                    if len(template) >= 6:
+                        header_pages.setdefault(template, set()).add(pno)
+                pages.append((width, height, blocks))
     except Exception:
+        logging.getLogger(__name__).warning("参考文献预扫描失败", exc_info=True)
         return _PdfReferenceIndex()
 
-    ref_blob = _normalize_ref_fingerprint("\n".join(ref_chunks))
-    repeated_headers = {tmpl for tmpl, pages in header_page_counts.items() if len(pages) >= 2}
-    return _PdfReferenceIndex(ref_blob=ref_blob, repeated_headers=repeated_headers)
+    repeated = {key for key, seen in header_pages.items() if len(seen) >= 2}
+    chunks: list[str] = []
+    ref_lines: set[str] = set()
+    in_references = False
+    for pno, (width, height, blocks) in enumerate(pages):
+        if pno == 0 and len(pages) >= 4 and any(
+            re.search(r"(?im)^\s*(?:table of contents|contents|目录)\s*$", block[4]) for block in blocks
+        ):
+            continue  # 仅跳过明确的目录页，长文档也可能从参考文献开始
+        body = [block for block in blocks if _margin_template(block, height) not in repeated]
+        for *_, text in _reading_order(body, width):
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            if not in_references:
+                heading = next((i for i, line in enumerate(lines[:3]) if _REF_SECTION_HEADING_RE.match(line)), None)
+                if heading is None:
+                    continue
+                in_references = True
+                lines = lines[heading + 1:]
+            if not lines:
+                continue
+            if len(lines[0]) <= 60 and _POST_REF_SECTION_HEADING_RE.match(lines[0]):
+                return _PdfReferenceIndex("".join(chunks), repeated, ref_lines)
+            normalized = [_normalize_ref_fingerprint(line) for line in lines]
+            chunk = "".join(normalized)
+            chunks.append(chunk)
+            ref_lines.update(normalized)
+            ref_lines.add(chunk)
+    return _PdfReferenceIndex("".join(chunks), repeated, ref_lines)
 
 
 def _looks_like_running_header(text: str) -> bool:
@@ -465,16 +472,16 @@ def _looks_like_reference_block(text: str) -> bool:
         return True
     if _ACTIVE_REF_INDEX.matches_reference(raw):
         return True
-    if len(raw) < 35:
-        return False
     # 首页收稿/修订/录用日期栏（常附带文章自身 DOI）属于论文元信息，不算参考文献
     low = raw.lower()
     if "received" in low and ("accepted" in low or "revised" in low):
         return False
 
-    doi_hits = len(_DOI_URL_RE.findall(raw))
-    if doi_hits >= 2:
+    unique_dois = {doi.casefold().rstrip(".,;:)") for doi in _DOI_URL_RE.findall(raw)}
+    if len(unique_dois) >= 2:
         return True
+    if len(raw) < 35:
+        return False
 
     # 整栏合并的无 DOI 期刊参考文献（如 Fuel / Combust Flame 的 YEAR;VOL:PAGES 格式）
     jvp_hits = len(_JOURNAL_VOL_PAGE_RE.findall(raw))
@@ -502,7 +509,7 @@ def _looks_like_reference_block(text: str) -> bool:
 
     # 含编号引文起始 + 年份/期刊卷页/DOI 特征（覆盖跨块拆分的参考文献）
     if entry_hits >= 1 and (
-        doi_hits >= 1
+        unique_dois
         or jvp_hits >= 1
         or "doi.org/" in low
         or "partnerid=" in low
@@ -669,9 +676,7 @@ def _validate_llm_translation_output(
         src_body = prompt[s_idx + len(single_marker) :].strip()
         src_clean = _PLACEHOLDER_TOKEN_RE.sub("", src_body)
         out_clean = _PLACEHOLDER_TOKEN_RE.sub("", text)
-        if len(_READABLE_CHAR_RE.findall(src_clean)) >= 40 and len(
-            _READABLE_CHAR_RE.findall(out_clean)
-        ) == 0:
+        if sum(1 for ch in src_clean if ch.isalnum()) >= 40 and not any(ch.isalnum() for ch in out_clean):
             raise _EmptyOrTruncatedTranslationError("单段译文丢失全部正文内容")
 
     return text
@@ -774,6 +779,21 @@ def _build_anthropic_messages_endpoint(base_url: str) -> str:
     return f"{clean}/v1/messages"
 
 
+def _cache_endpoint(base_url: str, api_key: str) -> str:
+    """区分不同部署，忽略 URL 中的身份凭据、查询串与片段。"""
+    parts = urlsplit(base_url.strip())
+    host = (parts.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    port = parts.port
+    if port and (parts.scheme, port) not in {("https", 443), ("http", 80)}:
+        host = f"{host}:{port}"
+    path = parts.path.rstrip("/")
+    if api_key:
+        path = path.replace(api_key, "***").replace(quote(api_key, safe=""), "***")
+    return f"{parts.scheme.lower()}://{host}{path}"
+
+
 def create_safe_openai_translator(
     lang_in: str,
     lang_out: str,
@@ -828,13 +848,16 @@ def create_safe_openai_translator(
             self._api_key_str = api_key or ""
             self._reasoning_effort = norm_effort
             self._reasoning_disabled = norm_effort == "default"
-            # 将协议与思考强度纳入翻译缓存键，避免切换思考强度后误命中旧缓存
-            if hasattr(self, "add_cache_impact_parameters"):
+            endpoint = _cache_endpoint(str(self.client.base_url), self._api_key_str)
+            for key, value in (
+                ("base_url", endpoint),
+                ("api_protocol", "anthropic" if use_anthropic else "openai"),
+                ("reasoning_effort", norm_effort),
+            ):
                 try:
-                    self.add_cache_impact_parameters("api_protocol", "anthropic" if use_anthropic else "openai")
-                    self.add_cache_impact_parameters("reasoning_effort", norm_effort)
-                except Exception:
-                    pass
+                    self.add_cache_impact_parameters(key, value)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("注册缓存参数 %s 失败 (%s)", key, type(exc).__name__)
             if min_request_interval > 0:
                 _emit(
                     {
@@ -1592,7 +1615,7 @@ def _inspect_pdf_scan_state(pdf_path: Path, pages_spec: str = "") -> tuple[int, 
             p_area = float(page.rect.width * page.rect.height)
             max_img_ratio = 0.0
             for info in page.get_image_info(xrefs=True):
-                rect = pymupdf.Rect(info["bbox"]) & page.rect
+                rect = (pymupdf.Rect(info["bbox"]) * page.rotation_matrix) & page.rect
                 ratio = (rect.width * rect.height) / p_area if p_area > 0 else 0.0
                 if ratio > max_img_ratio:
                     max_img_ratio = ratio
@@ -1672,21 +1695,25 @@ def _build_rapidocr_searchable_pdf(
                     fs = body_fs
                 else:
                     fs = round(max(5.5, min(36.0, box_h * 0.78)), 1)
-                tw = pymupdf.get_text_length(text, fontname="helv", fontsize=fs)
-                if tw > box_w * 1.15 and tw > 0:
-                    fs = round(max(4.5, fs * (box_w / tw)), 1)
+                font = "helv" if text.isascii() else "china-s"
+                tw = pymupdf.get_text_length(text, fontname=font, fontsize=fs)
+                if tw > box_w:
+                    fs *= box_w / tw
                 baseline_y = y1 - box_h * 0.15
+                # OCR 坐标来自已旋转的显示图；insert_text 接收未旋转的 PDF 坐标。
+                origin = pymupdf.Point(x0, baseline_y) * page.derotation_matrix
                 try:
                     page.insert_text(
-                        (x0, baseline_y),
+                        origin,
                         text,
                         fontsize=fs,
-                        fontname="helv",
+                        fontname=font,
+                        rotate=page.rotation,
                         render_mode=3,
                     )
                     total_lines += 1
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).warning("第 %d 页 OCR 文字层写入失败", pno + 1, exc_info=True)
 
         # 保持与原 PDF 完全一致的文件名，确保最终双语输出文件名不受临时路径影响
         out_pdf = temp_dir / src_pdf.name
@@ -1697,7 +1724,7 @@ def _build_rapidocr_searchable_pdf(
     _emit(
         {
             "type": "info",
-            "message": f"[提示] 本地 RapidOCR 离线识别完成（共识别 {total_lines} 行文字），已启用扫描件兼容排版模式继续翻译...",
+            "message": f"[提示] 本地 RapidOCR 离线识别完成（共识别 {total_lines} 行文字）。",
         }
     )
     return out_pdf, total_lines
@@ -1791,6 +1818,24 @@ async def _ensure_core_assets() -> None:
         )
 
 
+def _load_worker_glossaries(args: argparse.Namespace, lang_out: str) -> list:
+    from babeldoc.glossary import Glossary, GlossaryEntry
+
+    lang_out = normalize_babeldoc_lang(lang_out)
+    paths = [*args.glossary, *(p.strip() for p in args.glossaries.split(",") if p.strip())]
+    glossaries = []
+    for raw_path in dict.fromkeys(paths):
+        path = Path(raw_path)
+        entries = [
+            GlossaryEntry(source=item.source, target=item.target, target_language=lang_out)
+            for item in load_glossary_csv(path)
+            if normalize_babeldoc_lang(item.tgt_lng).casefold() == lang_out.casefold()
+        ]
+        if entries:
+            glossaries.append(Glossary(name=path.stem, entries=entries))
+    return glossaries
+
+
 async def _run(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -1858,7 +1903,6 @@ async def _run(argv: list[str] | None = None) -> int:
         TranslationConfig,
         WatermarkOutputMode,
     )
-    from babeldoc.glossary import Glossary
     from babeldoc.translator.translator import set_translate_rate_limiter
 
     qps = max(1, int(args.qps))
@@ -1890,12 +1934,7 @@ async def _run(argv: list[str] | None = None) -> int:
             request_timeout=args.request_timeout,
         )
 
-    glossaries: list[Glossary] = []
-    if args.glossaries.strip():
-        for raw_p in args.glossaries.split(","):
-            g_path = Path(raw_p.strip())
-            if g_path.is_file():
-                glossaries.append(Glossary.from_csv(g_path, lang_out))
+    glossaries = _load_worker_glossaries(args, lang_out)
 
     watermark_mode = WatermarkOutputMode.NoWatermark
     if args.watermark_output_mode == "watermarked":
@@ -1923,18 +1962,23 @@ async def _run(argv: list[str] | None = None) -> int:
             effective_input, recognized_lines = _build_rapidocr_searchable_pdf(
                 input_path, pure_img_pages, Path(ocr_temp_dir.name)
             )
-            if recognized_lines == 0:
+            if recognized_lines == 0 and len(pure_img_pages) >= total_target_pages:
                 _emit(
                     {
                         "type": "error",
                         "error": "本地 RapidOCR 未能在扫描图片中识别出文字，请确认 PDF 图片清晰度。",
                     }
                 )
+                ocr_temp_dir.cleanup()
                 return 1
-            use_ocr_workaround = True
             use_skip_scanned = True
             use_auto_ocr_workaround = False
-            effective_split_short_lines = False
+            if recognized_lines == 0:
+                effective_input = input_path
+                _emit({"type": "info", "message": "[提示] 扫描页未识别出文字，继续翻译原 PDF 中的文字页。"})
+            else:
+                use_ocr_workaround = True
+                effective_split_short_lines = False
         elif total_target_pages > 0 and full_img_pages >= max(1, (total_target_pages + 1) // 2):
             _emit(
                 {

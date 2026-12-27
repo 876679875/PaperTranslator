@@ -6,8 +6,10 @@ import hashlib
 import json
 import sys
 import threading
+import time
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -383,6 +385,10 @@ def test_static_powershell_payload_no_path_interpolation(tmp_path: Path) -> None
     assert "Test-WorkerAlive" in script
     assert params["expectedSha256"] == FAKE_SHA_PATCH
     assert params["oldPid"] == 12345
+    assert params["workerPid"] == 0
+    assert 'Get-CimInstance Win32_Process -Filter "Name=\'pbt_worker.exe\'" -ErrorAction Stop' in script
+    assert "Get-Process -Name pbt_worker -ErrorAction Stop" in script
+    assert "Get-Process -Id $workerPid" in script
     assert params["installDir"] == str(tricky_dir)
 
 
@@ -475,8 +481,8 @@ def test_build_release_version_consistency_and_portable_zip_privacy_guard(tmp_pa
     (fake_dist / "data" / "glossaries").mkdir(parents=True)
     (fake_dist / f"{build_release.APP_NAME}.exe").write_bytes(b"MZ")
     (fake_dist / "_internal" / "pbt_worker.exe").write_bytes(b"MZ")
-    (fake_dist / "_internal" / "app_code" / "config.py").write_text("APP_VERSION='1.5.4'\n", encoding="utf-8")
-    (fake_dist / "_internal" / "app_code" / "engine_worker.py").write_text("def main(a): return 0\n", encoding="utf-8")
+    for module in build_release.APP_CODE_MODULES:
+        (fake_dist / "_internal" / "app_code" / f"{module}.py").write_text("# test\n", encoding="utf-8")
     (fake_dist / "data" / "config.json").write_text('{"api_key": "secret"}', encoding="utf-8")
 
     with pytest.raises(RuntimeError, match="隐私泄露"):
@@ -488,7 +494,7 @@ def test_build_release_version_consistency_and_portable_zip_privacy_guard(tmp_pa
 
     # 移除 config.json 后，仅保留官方白名单示例术语表，不混入用户自建术语表
     (fake_dist / "data" / "config.json").unlink()
-    (fake_dist / "data" / "glossaries" / build_release.STARTER_GLOSSARY_NAME).write_text("source,target,tgt_lng\n", encoding="utf-8")
+    (fake_dist / "data" / "glossaries" / build_release.STARTER_GLOSSARY_NAME).write_text("private", encoding="utf-8")
     (fake_dist / "data" / "glossaries" / "private_notes.csv").write_text("secret,val,zh\n", encoding="utf-8")
 
     zip_path = build_release.create_portable_archive(
@@ -500,7 +506,13 @@ def test_build_release_version_consistency_and_portable_zip_privacy_guard(tmp_pa
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = zf.namelist()
-        assert any(build_release.STARTER_GLOSSARY_NAME in n for n in names)
+        glossary = next(n for n in names if build_release.STARTER_GLOSSARY_NAME in n)
+        assert zf.read(glossary).decode("utf-8").splitlines() == [
+            "source,target,tgt_lng",
+            "ablation study,消融实验,zh",
+            "state-of-the-art,现有最优,zh",
+            "ground truth,真值,zh",
+        ]
         assert not any("private_notes.csv" in n for n in names)
         assert not any("config.json" in n for n in names)
 
@@ -561,3 +573,454 @@ def test_check_for_updates_concurrent_race_ignores_slow_raw(monkeypatch: pytest.
     assert res.has_update is True
     assert res.latest is not None and res.latest.version == "1.5.5"
     assert dt < 1.0
+
+
+class _StreamResponse:
+    def __init__(self, *chunks: bytes, status=200, **headers):
+        self.status_code = status
+        self.headers = headers
+        self.chunks = chunks
+        self.closed = False
+
+    def iter_content(self, chunk_size):
+        yield from self.chunks
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def _manifest(version: str) -> dict:
+    return {
+        "version": version,
+        "installer": {
+            "name": updater.safe_local_installer_name(version, "installer"),
+            "url": updater.expected_asset_url(version, "installer"),
+            "sha256": FAKE_SHA_SETUP,
+        },
+    }
+
+
+def test_forced_check_waits_for_api_after_both_old_manifests(monkeypatch):
+    latest = _manifest("1.6.0")["installer"]
+    seen = []
+
+    def get(url, **kwargs):
+        seen.append((url, threading.current_thread().daemon))
+        assert kwargs["stream"] and not kwargs["allow_redirects"]
+        if url.endswith("SHA256SUMS.txt"):
+            return _StreamResponse(f"{FAKE_SHA_SETUP}  {latest['name']}\n".encode())
+        if "api.github.com" in url:
+            time.sleep(0.08)
+            payload = {
+                "tag_name": "v1.6.0",
+                "assets": [
+                    {"name": latest["name"], "browser_download_url": latest["url"]},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": latest["url"].rsplit("/", 1)[0] + "/SHA256SUMS.txt"},
+                ],
+            }
+        else:
+            payload = _manifest("1.5.4")
+        return _StreamResponse(json.dumps(payload).encode())
+
+    monkeypatch.setattr(updater.requests, "get", get)
+    result = updater.check_for_updates(current_version="1.5.5", force_api_verify=True)
+    assert result.has_update and result.latest.version == "1.6.0"
+    assert result.latest.source == "github-api"
+    assert len(seen) == 4 and all(daemon for _, daemon in seen)
+
+
+def test_check_merges_new_versions_within_grace_period(monkeypatch):
+    def fetch(url, **kwargs):
+        if "raw.githubusercontent.com" in url:
+            time.sleep(0.05)
+            return _manifest("1.10.0")
+        return _manifest("1.9.0")
+
+    monkeypatch.setattr(updater, "_fetch_json", fetch)
+    result = updater.check_for_updates(current_version="1.5.5")
+    assert result.latest.version == "1.10.0"
+
+
+def test_api_error_cannot_confirm_a_stale_manifest(monkeypatch):
+    def fetch(url, **kwargs):
+        if "api.github.com" in url:
+            raise ConnectionError("unavailable")
+        return _manifest("1.5.4")
+
+    monkeypatch.setattr(updater, "_fetch_json", fetch)
+    start = time.monotonic()
+    result = updater.check_for_updates(current_version="1.5.5", force_api_verify=True, timeout=0.15)
+    assert 0.12 <= time.monotonic() - start < 1.0
+    assert not result.has_update
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_metadata_limit_checks_declared_and_streamed_bytes(monkeypatch, declared):
+    monkeypatch.setattr(updater, "_MAX_METADATA_BYTES", 8)
+    response = _StreamResponse(b'{"x":', b'123}', **({"Content-Length": "9"} if declared else {}))
+    monkeypatch.setattr(updater.requests, "get", lambda *a, **kw: response)
+    with pytest.raises(RuntimeError, match="大小上限"):
+        updater._fetch_json("https://api.github.com/latest")
+    assert response.closed
+
+
+def test_cancel_check_stops_metadata_streams(monkeypatch):
+    cancel = threading.Event()
+    finished = threading.Event()
+
+    class SlowResponse(_StreamResponse):
+        def iter_content(self, chunk_size):
+            cancel.set()
+            for _ in range(100):
+                time.sleep(0.01)
+                yield b" "
+            pytest.fail("取消后仍读取了整个响应")
+
+        def close(self):
+            finished.set()
+
+    monkeypatch.setattr(updater.requests, "get", lambda *a, **kw: SlowResponse())
+    with pytest.raises(RuntimeError, match="已取消检查"):
+        updater.check_for_updates(cancel_event=cancel)
+    assert finished.wait(0.6)
+
+
+def test_speed_race_deadline_applies_even_without_results(monkeypatch):
+    release = threading.Event()
+    workers = []
+
+    def blocked(url, **kwargs):
+        workers.append(threading.current_thread())
+        release.wait(2)
+        raise TimeoutError
+
+    monkeypatch.setattr(updater, "_PROBE_WALL_TIMEOUT", 0.1)
+    monkeypatch.setattr(updater, "_probe_range_support", blocked)
+    urls = ["https://one.example", "https://two.example"]
+    start = time.monotonic()
+    try:
+        entries = updater._rank_candidates_by_speed(urls)
+        assert time.monotonic() - start < 0.8
+        assert entries == [(url, None, "unprobed") for url in urls]
+        assert len(workers) == 2 and all(worker.daemon for worker in workers)
+    finally:
+        release.set()
+
+
+def test_probe_timeout_is_distinct_from_failed_probe(monkeypatch):
+    def probe(url, **kwargs):
+        if "timeout" in url:
+            raise updater.requests.Timeout
+        raise ConnectionError("dead")
+
+    monkeypatch.setattr(updater, "_probe_range_support", probe)
+    assert updater._rank_candidates_by_speed(["https://dead.example", "https://timeout.example"]) == [
+        ("https://timeout.example", None, "unprobed"),
+        ("https://dead.example", None, "failed"),
+    ]
+
+
+def test_failed_probes_never_retried_after_other_sources_fail(monkeypatch, tmp_path):
+    asset = updater.UpdateAsset(**_manifest("1.6.0")["installer"])
+    entries = [
+        ("https://dead.example", None, "failed"),
+        (asset.url, (False, asset.url, 0, 100.0), "ok"),
+        ("https://slow.example", None, "unprobed"),
+    ]
+    calls = []
+
+    def fail(url, **kwargs):
+        calls.append((url, kwargs["has_more_candidates"]))
+        raise RuntimeError("download failed")
+
+    monkeypatch.setattr(updater, "_rank_candidates_by_speed", lambda *a, **kw: entries)
+    monkeypatch.setattr(updater, "_probe_range_support", lambda url: (False, url, 0, 1.0))
+    monkeypatch.setattr(updater, "_download_single_stream", fail)
+    with pytest.raises(RuntimeError, match="download failed"):
+        updater.download_update_asset(asset, version="1.6.0", dest_dir=tmp_path)
+    assert calls == [(asset.url, True), ("https://slow.example", False)]
+
+
+@pytest.mark.parametrize("official_position", ["first", "last", "failed"])
+def test_mixed_hash_failure_retries_official_alone(monkeypatch, tmp_path, official_position):
+    asset = updater.UpdateAsset(**_manifest("1.6.0")["installer"])
+    total = updater._PARALLEL_MIN_BYTES
+    urls = ["https://a.example", "https://b.example"]
+    urls.insert(0 if official_position == "first" else 2, asset.url)
+    entries = [(u, (True, u, total, 100.0), "ok") for u in urls]
+    if official_position == "failed":
+        entries[-1] = (asset.url, None, "failed")
+    calls = []
+
+    def mixed(sources, *, tried_urls_out, part_path, **kwargs):
+        tried_urls_out.update(u for u, _ in sources)
+        assert len(tried_urls_out) >= 2
+        part_path.write_bytes(b"MZbad")
+        return total, FAKE_SHA_PATCH
+
+    def direct(url, *, part_path, has_more_candidates, **kwargs):
+        calls.append((url, has_more_candidates))
+        part_path.write_bytes(b"MZgood")
+        return 6, FAKE_SHA_SETUP
+
+    monkeypatch.setattr(updater, "_rank_candidates_by_speed", lambda *a, **kw: entries)
+    monkeypatch.setattr(updater, "_download_parallel_chunks", mixed)
+    monkeypatch.setattr(updater, "_download_single_stream", direct)
+    out = updater.download_update_asset(asset, version="1.6.0", dest_dir=tmp_path)
+    assert out.read_bytes() == b"MZgood"
+    assert calls == [(asset.url, False)]
+    assert not list(out.parent.glob("*.part"))
+
+
+def _chunks(tmp_path, urls, **kw):
+    return updater._download_parallel_chunks(
+        [(url, url) for url in urls],
+        total=6,
+        part_path=tmp_path / "chunks.part",
+        has_unprobed_fallbacks=True,
+        progress_cb=None,
+        cancel_event=None,
+        workers=1,
+        **kw,
+    )
+
+
+def _single(tmp_path, url):
+    return updater._download_single_stream(
+        url, expected_size=6, part_path=tmp_path / "single.part",
+        source_label="test", has_more_candidates=True, progress_cb=None, cancel_event=None,
+    )
+
+
+def _session_with(get):
+    return SimpleNamespace(get=get, close=lambda: None)
+
+
+@pytest.mark.parametrize("exhaust_switches", [False, True])
+def test_chunk_switches_do_not_consume_network_retries(monkeypatch, tmp_path, exhaust_switches):
+    urls = [f"https://node{i}.example/file" for i in range(6)]
+    ticks = iter(range(0, 200, 10))
+    monkeypatch.setattr(updater, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        assert kwargs["headers"]["Range"] == "bytes=0-5"
+        assert kwargs["allow_redirects"] is False
+        if len(calls) in (2, 4):
+            raise ConnectionError("interrupted")
+        # 三次低速切线和两次网络失败后，最后一条线路一次写满，不能因低速而丢弃。
+        chunks = [b"MZgood"] if url == urls[-1] else [b"MZ", b"slow"]
+        return _StreamResponse(*chunks, status=206, **{"Content-Range": "bytes 0-5/6"})
+
+    monkeypatch.setattr(updater.requests, "Session", lambda: _session_with(get))
+    if exhaust_switches:
+        monkeypatch.setattr(updater, "_MAX_CHUNK_SWITCHES", 2)
+        with pytest.raises(RuntimeError, match="切换线路次数过多"):
+            _chunks(tmp_path, urls)
+        assert calls == urls[:5]
+    else:
+        assert _chunks(tmp_path, urls) == (6, hashlib.sha256(b"MZgood").hexdigest())
+        assert calls == urls
+        assert (tmp_path / "chunks.part").read_bytes() == b"MZgood"
+
+
+def test_preallocated_file_does_not_prove_chunks_completed(monkeypatch, tmp_path):
+    # 模拟队列异常提前耗尽，预分配文件大小正确也必须先拒绝。
+    def missing_chunk(self):
+        raise updater.queue.Empty
+
+    monkeypatch.setattr(updater.queue.Queue, "get_nowait", missing_chunk)
+    with pytest.raises(RuntimeError, match="分片未全部完成"):
+        _chunks(tmp_path, ["https://one.example"])
+
+
+def test_last_slow_block_finishes_without_switching(monkeypatch, tmp_path):
+    ticks = iter([0.0, 10.0])
+    monkeypatch.setattr(updater, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(updater.requests, "get", lambda *a, **kw: _StreamResponse(b"MZgood"))
+    assert _single(tmp_path, "https://one.example") == (6, hashlib.sha256(b"MZgood").hexdigest())
+
+
+@pytest.mark.parametrize("location", [
+    "http://cdn.example/file", "https://LOCALHOST./", "//127.0.0.1/file",
+    "https://10.1.2.3", "https://169.254.169.254/", "https://[::1]/",
+    "https://[::ffff:192.168.1.1]/", "https://[fe80::1]/", "https://127.1/",
+])
+def test_all_download_paths_block_unsafe_redirect_before_get(monkeypatch, tmp_path, location):
+    root = "https://mirror.example/download"
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        assert kwargs["allow_redirects"] is False
+        return _StreamResponse(status=302, Location=location)
+
+    monkeypatch.setattr(updater.requests, "get", get)
+    monkeypatch.setattr(updater.requests, "Session", lambda: _session_with(get))
+    with pytest.raises(RuntimeError, match="HTTPS|localhost|IP"):
+        updater._probe_range_support(root)
+    with pytest.raises(RuntimeError, match="HTTPS|localhost|IP"):
+        _single(tmp_path, root)
+    with pytest.raises(RuntimeError, match="HTTPS|localhost|IP"):
+        _chunks(tmp_path, [root])
+    assert calls and set(calls) == {root}
+
+
+@pytest.mark.parametrize("redirects", [8, 9])
+def test_download_redirect_limit_and_relative_location(monkeypatch, redirects):
+    responses = []
+
+    def get(url, **kwargs):
+        assert url == f"https://cdn.example/{len(responses)}"
+        assert kwargs["headers"]["Range"] == "bytes=0-5"
+        if len(responses) < redirects:
+            resp = _StreamResponse(status=307, Location=f"/{len(responses) + 1}")
+        else:
+            resp = _StreamResponse(b"MZgood", status=206, **{"Content-Range": "bytes 0-5/6"})
+            resp.url = url
+        responses.append(resp)
+        return resp
+
+    monkeypatch.setattr(updater.requests, "get", get)
+    if redirects == 8:
+        info = updater._probe_range_support("https://cdn.example/0", probe_bytes=6)
+        assert info[:3] == (True, "https://cdn.example/8", 6)
+    else:
+        with pytest.raises(RuntimeError, match="重定向次数过多"):
+            updater._probe_range_support("https://cdn.example/0", probe_bytes=6)
+    assert len(responses) == 9 and all(resp.closed for resp in responses)
+
+
+def test_launch_passes_worker_pid_via_json(monkeypatch, tmp_path):
+    monkeypatch.setattr(updater, "can_auto_install", lambda: True)
+    monkeypatch.setattr(updater, "get_default_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(updater, "get_app_root_dir", lambda: tmp_path)
+    monkeypatch.setattr(updater.subprocess, "Popen", lambda *a, **kw: None)
+    installer = tmp_path / "sample.exe"
+    installer.write_bytes(b"MZ")
+    script = updater.launch_installer_after_exit(installer, expected_sha256=FAKE_SHA_SETUP, worker_pid=54321)
+    params = json.loads(script.with_suffix(".json").read_text(encoding="utf-8"))
+    assert params["workerPid"] == 54321
+    assert "54321" not in script.read_text(encoding="utf-8-sig")
+
+
+@pytest.fixture
+def built_dist(monkeypatch, tmp_path):
+    """所有构建输入都位于测试目录，避免读取开发机缓存或生成真实安装包。"""
+    import site
+
+    root = tmp_path / "project"
+    dist = root / "dist"
+    src = root / "src"
+    for folder in (dist / "_internal", src, root / "assets" / "default_glossaries", root / "zotero-plugin"):
+        folder.mkdir(parents=True)
+    monkeypatch.setattr(build_release, "ROOT_DIR", root)
+    monkeypatch.setattr(build_release, "SRC_DIR", src)
+    monkeypatch.setattr(build_release, "APP_DIST_DIR", dist)
+    monkeypatch.setattr(site, "getsitepackages", lambda: [])
+    (dist / f"{build_release.APP_NAME}.exe").write_bytes(b"MZ")
+    (dist / "pbt_worker.exe").write_bytes(b"MZ")
+    (root / "zotero-plugin" / "paper-translator-zotero7.xpi").write_bytes(b"PK")
+    (root / "assets" / "default_glossaries" / build_release.STARTER_GLOSSARY_NAME).write_bytes(b"official")
+    for module in build_release.APP_CODE_MODULES:
+        (src / f"{module}.py").write_bytes(f"# {module}\n".encode())
+    build_release.copy_runtime_resources()
+    return dist
+
+
+def test_build_records_and_checks_all_modules(built_dist, tmp_path):
+    internal = built_dist / "_internal"
+    recorded = json.loads((internal / "build_meta.json").read_text(encoding="utf-8"))
+    assert recorded == {
+        "version": cfg_mod.APP_VERSION,
+        "runtime_revision": cfg_mod.RUNTIME_REVISION,
+        "module_hashes": {
+            name: hashlib.sha256(f"# {name}\n".encode()).hexdigest() for name in build_release.APP_CODE_MODULES
+        },
+    }
+    assert (internal / "runtime_meta.ini").read_text(encoding="ascii").splitlines() == [
+        "[Runtime]", f"RuntimeRevision={cfg_mod.RUNTIME_REVISION}", f"AppVersion={cfg_mod.APP_VERSION}",
+    ]
+    assert (built_dist / "data" / "glossaries" / build_release.STARTER_GLOSSARY_NAME).read_bytes() == b"official"
+    build_release.verify_reusable_dist(built_dist)
+    (internal / "app_code" / "updater.py").unlink()
+    with pytest.raises(FileNotFoundError, match="updater.py"):
+        build_release.stage_clean_dist(built_dist, tmp_path / "stage")
+
+
+@pytest.mark.parametrize("change", [
+    "missing", "bad_json", "version", "runtime_revision", "module_hashes", "source", "dist", "ini",
+])
+def test_skip_pyinstaller_refuses_stale_artifacts(built_dist, monkeypatch, change):
+    internal = built_dist / "_internal"
+    meta = internal / "build_meta.json"
+    if change == "missing":
+        meta.unlink()
+    elif change == "bad_json":
+        meta.write_bytes(b"{")
+    elif change == "source":
+        (build_release.SRC_DIR / "history.py").write_bytes(b"# newer")
+    elif change == "dist":
+        (internal / "app_code" / "updater.py").write_bytes(b"# tampered")
+    elif change == "ini":
+        (internal / "runtime_meta.ini").write_bytes(b"[Runtime]\n")
+    else:
+        recorded = json.loads(meta.read_text(encoding="utf-8"))
+        recorded[change] = {"runtime_revision": -1, "version": "0.0.1", "module_hashes": {}}[change]
+        meta.write_text(json.dumps(recorded), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["build_release.py", "--skip-pyinstaller", "--portable-zip"])
+    monkeypatch.setattr(build_release, "verify_version_consistency", lambda version: None)
+    with pytest.raises(RuntimeError, match="--skip-pyinstaller"):
+        build_release.main()
+
+
+def test_release_uses_staging_and_runtime_define_for_both_packages(built_dist, tmp_path, monkeypatch):
+    out = tmp_path / "release"
+    scripts = []
+
+    def compile_script(command, **kwargs):
+        scripts.append(Path(command[-1]).name)
+        assert f"/DMyRuntimeRevision={cfg_mod.RUNTIME_REVISION}" in command
+        stage = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("/DSourceDistDir=")))
+        assert stage != built_dist
+        assert (stage / "_internal" / "runtime_meta.ini").is_file()
+        suffix = "Update" if scripts[-1].endswith("_patch.iss") else "Setup"
+        (out / f"PaperTranslator-v{cfg_mod.APP_VERSION}-{suffix}.exe").write_bytes(b"MZ")
+
+    monkeypatch.setattr(sys, "argv", ["build_release.py", "--skip-pyinstaller", "--notes", "test"])
+    monkeypatch.setattr(build_release, "RELEASE_OUT_DIR", out)
+    monkeypatch.setattr(build_release, "verify_version_consistency", lambda version: None)
+    monkeypatch.setattr(build_release, "find_iscc", lambda: tmp_path / "ISCC.exe")
+    monkeypatch.setattr(build_release.subprocess, "run", compile_script)
+    assert build_release.main() == 0
+    assert scripts == ["paper_translator.iss", "paper_translator_patch.iss"]
+
+
+def test_installers_and_release_workflow_guards():
+    full = (ROOT_DIR / "installer" / "paper_translator.iss").read_text(encoding="utf-8")
+    patch = (ROOT_DIR / "installer" / "paper_translator_patch.iss").read_text(encoding="utf-8")
+    for script in (full, patch):
+        assert "#ifndef SourceDistDir\n  #error" in script
+        assert "Compression=lzma2/normal" in script and "SolidCompression=no" in script
+    for item in (r"data\history.db*", r"data\*.corrupt*", r"data\*.log", r"data\engine_home\*", r"data\engine_home"):
+        assert item in full.split('Excludes: "', 1)[1].split('"', 1)[0].split(",")
+    assert "UnusedSibling(" in full
+    assert "if not RenameFile(TargetInternalDir, BackupDir) then\n        StopInstall(" in full
+    assert "procedure DeinitializeSetup" in full and "RenameFile(BackedUpInternalDir, TargetInternalDir)" in full
+    assert "InstallSucceeded := RuntimeComplete" in full and "GetCustomSetupExitCode" in full
+    assert "FindFirst(ModuleMask" in full and "FindNext(ModuleHandle)" in full
+    assert full.index("if not InstallSucceeded") < full.index("DelTree(BackedUpInternalDir")
+    assert r'Source: "{#SourceDistDir}\_internal\runtime_meta.ini"' in patch
+    assert patch.index("not FileExists(AppCodeConfig)") < patch.index("if not FileExists(MetadataFile) then")
+    assert "InstalledRevision <> '{#MyRuntimeRevision}'" in patch
+    assert "ComparePackedVersion(CurrentVersion, PatchVersion) > 0" in patch
+    workflow = (ROOT_DIR / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "pytest tests/ -v --tb=short" in workflow and "pytest tests/ -k" not in workflow
+    assert "v1.5.4+" in workflow and "v1.5.3 及更早" in workflow

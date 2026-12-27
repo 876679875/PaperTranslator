@@ -3,13 +3,26 @@
 from __future__ import annotations
 
 import csv
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from config import GLOSSARY_DIR
+from config import ASSETS_DIR, get_default_glossary_dir
 
 
 CSV_HEADERS = ["source", "target", "tgt_lng"]
+_LANG_NORMALIZE_MAP = {
+    "zh": "zh-CN", "zh-cn": "zh-CN", "zh-hans": "zh-CN",
+    "zh-tw": "zh-TW", "zh-hant": "zh-TW", "zh-hk": "zh-HK",
+    "ja": "ja", "jp": "ja", "ja-jp": "ja",
+    "ko": "ko-KR", "kr": "ko-KR", "ko-kr": "ko-KR",
+    "en": "en",
+}
+
+
+def normalize_babeldoc_lang(code: str) -> str:
+    raw = (code or "").strip().replace("_", "-")
+    return _LANG_NORMALIZE_MAP.get(raw.lower(), raw or "zh-CN")
 
 
 @dataclass
@@ -21,11 +34,20 @@ class GlossaryItem:
     tgt_lng: str = "zh"
 
 
-def ensure_glossary_dir(glossary_dir: Path = GLOSSARY_DIR) -> Path:
+def ensure_glossary_dir(glossary_dir: Path | None = None) -> Path:
     """确保术语表目录存在；若目录为空，自动生成一份示例术语表供编辑。"""
+    glossary_dir = glossary_dir or get_default_glossary_dir()
     glossary_dir.mkdir(parents=True, exist_ok=True)
-    if not list(glossary_dir.glob("*.csv")):
+    if not any(glossary_dir.glob("*.csv")):
         starter = glossary_dir / "通用科研术语表.csv"
+        template = ASSETS_DIR / "default_glossaries" / starter.name
+        if template.is_file():
+            try:
+                with template.open("rb") as src, starter.open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+            except FileExistsError:
+                pass
+            return glossary_dir
         save_glossary_csv(
             starter,
             [
@@ -37,10 +59,18 @@ def ensure_glossary_dir(glossary_dir: Path = GLOSSARY_DIR) -> Path:
     return glossary_dir
 
 
-def list_glossary_files(glossary_dir: Path = GLOSSARY_DIR) -> list[Path]:
+def list_glossary_files(glossary_dir: Path | None = None) -> list[Path]:
     """列出目录下所有 CSV 术语表文件。"""
-    ensure_glossary_dir(glossary_dir)
-    return sorted(glossary_dir.glob("*.csv"), key=lambda p: p.name.lower())
+    directory = ensure_glossary_dir(glossary_dir)
+    root = directory.resolve()
+    files = []
+    for path in directory.glob("*.csv"):
+        try:
+            if not path.is_symlink() and path.resolve(strict=True).is_relative_to(root) and path.is_file():
+                files.append(path)
+        except (OSError, RuntimeError):
+            continue
+    return sorted(files, key=lambda p: p.name.lower())
 
 
 def load_glossary_csv(csv_path: Path) -> list[GlossaryItem]:
@@ -51,7 +81,8 @@ def load_glossary_csv(csv_path: Path) -> list[GlossaryItem]:
     items: list[GlossaryItem] = []
     with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.reader(f)
-        for row_idx, row in enumerate(reader):
+        first_row = True
+        for row in reader:
             if not row or all(not cell.strip() for cell in row):
                 continue
             source = row[0].strip() if len(row) >= 1 else ""
@@ -59,7 +90,9 @@ def load_glossary_csv(csv_path: Path) -> list[GlossaryItem]:
             tgt_lng = row[2].strip() if len(row) >= 3 else "zh"
 
             # 跳过标准表头行
-            if row_idx == 0 and source.lower() in ("source", "src", "term", "英文", "原词"):
+            header = first_row and source.lower() in ("source", "src", "term", "英文", "原词")
+            first_row = False
+            if header and target.lower() in ("target", "tgt", "translation", "中文", "译文", "译名"):
                 continue
             if source and target:
                 items.append(GlossaryItem(source=source, target=target, tgt_lng=tgt_lng or "zh"))

@@ -358,6 +358,54 @@ APP_CODE_MODULES: tuple[str, ...] = (
     "runner",
     "updater",
 )
+STARTER_GLOSSARY_NAME = "通用科研术语表.csv"
+
+
+def _copy_starter_glossary(destination: Path) -> None:
+    # 即使复用 dist，也绝不采信可写数据目录中的同名 CSV。
+    template = ROOT_DIR / "assets" / "default_glossaries" / STARTER_GLOSSARY_NAME
+    glossary_dir = destination / "data" / "glossaries"
+    glossary_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(template, glossary_dir / STARTER_GLOSSARY_NAME)
+
+
+def _build_metadata(code_dir: Path) -> dict:
+    return {
+        "version": APP_VERSION,
+        "runtime_revision": RUNTIME_REVISION,
+        "module_hashes": {name: compute_sha256(code_dir / f"{name}.py") for name in APP_CODE_MODULES},
+    }
+
+
+def _runtime_metadata() -> str:
+    return f"[Runtime]\nRuntimeRevision={RUNTIME_REVISION}\nAppVersion={APP_VERSION}\n"
+
+
+def _write_build_metadata(internal_dir: Path) -> None:
+    metadata = _build_metadata(internal_dir / "app_code")
+    (internal_dir / "runtime_meta.ini").write_text(_runtime_metadata(), encoding="ascii")
+    (internal_dir / "build_meta.json").write_text(
+        json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def verify_reusable_dist(dist_app_dir: Path) -> None:
+    """复用前同时校验构建记录、当前源码和实际待分发的业务代码。"""
+    internal = dist_app_dir / "_internal"
+    try:
+        recorded = json.loads((internal / "build_meta.json").read_text(encoding="utf-8"))
+        runtime = (internal / "runtime_meta.ini").read_text(encoding="ascii")
+        expected = _build_metadata(SRC_DIR)
+        actual = _build_metadata(internal / "app_code")
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"无法校验复用产物，请移除 --skip-pyinstaller 重新构建：{exc}") from exc
+    if (
+        recorded != expected
+        or type(recorded["runtime_revision"]) is not int
+        or actual != expected
+        or runtime != _runtime_metadata()
+    ):
+        raise RuntimeError("构建元数据、版本或模块哈希不一致，请移除 --skip-pyinstaller 重新构建")
 
 
 def _write_spec_file(version: str) -> Path:
@@ -610,12 +658,8 @@ def copy_runtime_resources() -> None:
         raise FileNotFoundError(f"缺少必需的 Zotero 7 插件包：{xpi}")
     shutil.copy2(xpi, dst_zotero / xpi.name)
 
-    # 3. 通用示例术语表（绝不复制用户私有 config.json）
-    dst_glossaries = APP_DIST_DIR / "data" / "glossaries"
-    dst_glossaries.mkdir(parents=True, exist_ok=True)
-    starter_glossary = ROOT_DIR / "data" / "glossaries" / "通用科研术语表.csv"
-    if starter_glossary.is_file():
-        shutil.copy2(starter_glossary, dst_glossaries / starter_glossary.name)
+    # 3. 仅从仓库的只读模板生成示例术语表
+    _copy_starter_glossary(APP_DIST_DIR)
 
     # 4. 只读预置 babeldoc 缓存（独立存放于 bundled_cache/babeldoc，与用户可写目录解耦）
     src_cache = ROOT_DIR / "data" / "engine_home" / ".cache" / "babeldoc"
@@ -645,18 +689,13 @@ def copy_runtime_resources() -> None:
     leaked_cfg = APP_DIST_DIR / "data" / "config.json"
     if leaked_cfg.exists():
         raise RuntimeError(f"安全阻断：打包目录中检测到私有配置文件 {leaked_cfg}，已中止！")
-
-
-STARTER_GLOSSARY_NAME = "通用科研术语表.csv"
+    _write_build_metadata(APP_DIST_DIR / "_internal")
 
 
 def assert_staging_clean(staging_dir: Path) -> None:
     """对最终白名单 staging 目录执行零隐私审计，防止任何个人配置、日志、数据库或用户术语表混入分发包。"""
     forbidden_names = {
         "config.json",
-        "history.db",
-        "history.db-shm",
-        "history.db-wal",
         "cache.v1.db",
         "cache.v1.db-shm",
         "cache.v1.db-wal",
@@ -669,7 +708,12 @@ def assert_staging_clean(staging_dir: Path) -> None:
             raise RuntimeError(f"隐私安全阻断：分发目录包含禁止目录项 {rel}")
         if path.is_file():
             low_name = path.name.lower()
-            if low_name in forbidden_names or low_name.endswith((".log", ".corrupt")):
+            if (
+                low_name in forbidden_names
+                or low_name.startswith("history.db")
+                or low_name.endswith(".log")
+                or ".corrupt" in low_name
+            ):
                 raise RuntimeError(f"隐私安全阻断：分发目录包含敏感文件 {rel}")
             if (
                 len(rel.parts) >= 3
@@ -689,18 +733,11 @@ def stage_clean_dist(dist_app_dir: Path, staging_dir: Path) -> None:
     exe_src = dist_app_dir / f"{APP_NAME}.exe"
     internal_src = dist_app_dir / "_internal"
     worker_src = internal_src / "pbt_worker.exe"
-    app_code_cfg = internal_src / "app_code" / "config.py"
-    app_code_worker = internal_src / "app_code" / "engine_worker.py"
-    if (
-        not exe_src.is_file()
-        or not internal_src.is_dir()
-        or not worker_src.is_file()
-        or not app_code_cfg.is_file()
-        or not app_code_worker.is_file()
-    ):
-        raise FileNotFoundError(
-            f"打包产物不完整（需要 {APP_NAME}.exe、_internal/pbt_worker.exe 及 _internal/app_code/）：{dist_app_dir}"
-        )
+    required = [exe_src, worker_src]
+    required.extend(internal_src / "app_code" / f"{name}.py" for name in APP_CODE_MODULES)
+    for path in required:
+        if not path.is_file():
+            raise FileNotFoundError(f"打包产物不完整，缺少必需文件：{path}")
 
     staging_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(exe_src, staging_dir / exe_src.name)
@@ -711,12 +748,7 @@ def stage_clean_dist(dist_app_dir: Path, staging_dir: Path) -> None:
         if src_d.is_dir():
             shutil.copytree(src_d, staging_dir / dir_name)
 
-    # 仅允许白名单官方示例术语表进入分发包，严禁通配复制用户自建 CSV
-    starter_csv = dist_app_dir / "data" / "glossaries" / STARTER_GLOSSARY_NAME
-    if starter_csv.is_file():
-        dst_g = staging_dir / "data" / "glossaries"
-        dst_g.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(starter_csv, dst_g / STARTER_GLOSSARY_NAME)
+    _copy_starter_glossary(staging_dir)
 
     manual_src = dist_app_dir / "使用说明.md"
     if manual_src.is_file():
@@ -835,9 +867,10 @@ def main() -> int:
         return 0
 
     verify_version_consistency(version)
-    ensure_offline_assets(allow_download=args.download_assets)
-
-    if not args.skip_pyinstaller:
+    if args.skip_pyinstaller:
+        verify_reusable_dist(APP_DIST_DIR)
+    else:
+        ensure_offline_assets(allow_download=args.download_assets)
         run_pyinstaller(version)
         prune_qt_binaries()
         copy_runtime_resources()
@@ -872,6 +905,7 @@ def main() -> int:
 
         common_defs = [
             f"/DMyAppVersion={version}",
+            f"/DMyRuntimeRevision={RUNTIME_REVISION}",
             f"/DSourceDistDir={staging_dir}",
             f"/DOutputDir={RELEASE_OUT_DIR}",
         ]

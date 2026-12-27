@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import re
-import shutil
 import sqlite3
 import tempfile
+import time
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 
 _UUID_STEM_RE = re.compile(
@@ -77,17 +78,56 @@ class LibraryPaper:
     modified_at: str = ""
     size_mb: float = 0.0
     item_key: str = ""
+    collections: tuple[str, ...] = ()
 
 
 def _copy_sqlite_snapshot(db_path: Path, temp_dir: Path) -> Path:
-    """复制 sqlite 主文件及 WAL/SHM 旁文件到临时目录，避免触碰运行中的 Zotero 锁。"""
+    """只读备份包含已提交 WAL 的一致视图，锁冲突时有限重试。"""
     snapshot = temp_dir / db_path.name
-    shutil.copy2(db_path, snapshot)
-    for suffix in ("-wal", "-shm"):
-        sidecar = db_path.with_name(db_path.name + suffix)
-        if sidecar.is_file():
-            shutil.copy2(sidecar, temp_dir / sidecar.name)
-    return snapshot
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+
+    # backup() 内部会无限重试 BUSY/LOCKED，connect(timeout=...) 无法单独限制它。
+    def check_lock(status: int, remaining: int, total: int) -> None:
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise sqlite3.OperationalError("Zotero 数据库正忙，请稍后重试")
+
+    for attempt in range(3):
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as src, closing(
+                sqlite3.connect(snapshot)
+            ) as dst:
+                src.backup(dst, progress=check_lock)
+            return snapshot
+        except sqlite3.OperationalError:
+            if attempt == 2:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+
+
+def _resolve_attachment(storage_dir: Path, att_key: str, raw_path: str) -> Path | None:
+    """在访问文件前拒绝网络路径，并将 storage: 附件限制在其专属目录内。"""
+    stored = raw_path.startswith("storage:")
+    name = raw_path.removeprefix("storage:")
+    win_path = PureWindowsPath(name)
+    if name.replace("\\", "/").startswith("//") or win_path.suffix.lower() != ".pdf":
+        return None
+    try:
+        if stored:
+            if not re.fullmatch(r"[A-Z0-9]{8}", att_key) or win_path.anchor or ".." in win_path.parts:
+                return None
+            root = storage_dir.resolve() / att_key
+            if root.resolve() != root:
+                return None
+            path = root.joinpath(*win_path.parts).resolve()
+            if not path.is_relative_to(root):
+                return None
+        else:
+            path = Path(name).resolve()
+        if str(path).startswith(("\\\\", "//")) or path.suffix.lower() != ".pdf":
+            return None
+        return path if path.is_file() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def scan_zotero_library(zotero_data_dir: Path) -> tuple[list[str], list[LibraryPaper]]:
@@ -99,7 +139,7 @@ def scan_zotero_library(zotero_data_dir: Path) -> tuple[list[str], list[LibraryP
 
     with tempfile.TemporaryDirectory(prefix="zotero_ro_") as tmp:
         snapshot = _copy_sqlite_snapshot(db_path, Path(tmp))
-        conn = sqlite3.connect(f"file:{snapshot.as_posix()}?mode=ro", uri=True)
+        conn = sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
             # 1. 读取全部非删除分类
@@ -155,33 +195,29 @@ def scan_zotero_library(zotero_data_dir: Path) -> tuple[list[str], list[LibraryP
     for row in rows:
         raw_path = str(row["att_path"] or "")
         att_key = str(row["att_key"] or "")
-        if raw_path.startswith("storage:"):
-            rel_name = raw_path[len("storage:") :]
-            pdf_path = storage_dir / att_key / rel_name
-        else:
-            pdf_path = Path(raw_path)
-
-        if not pdf_path.is_file():
+        pdf_path = _resolve_attachment(storage_dir, att_key, raw_path)
+        if pdf_path is None:
             continue
         # 跳过已翻译产出的双语/中文 PDF，避免重复入队
         lower_name = pdf_path.name.lower()
         if lower_name.endswith((".dual.pdf", ".mono.pdf", "-dual.pdf", "-mono.pdf")):
             continue
 
-        norm_key = str(pdf_path.resolve()).lower()
+        norm_key = str(pdf_path).lower()
         if norm_key in seen_paths:
             continue
         seen_paths.add(norm_key)
 
         stat = pdf_path.stat()
         owner_id = row["parent_id"] if row["parent_id"] is not None else row["att_id"]
-        cols = item_cols.get(owner_id, ["未分类"])
+        cols = tuple(sorted(set(item_cols.get(owner_id, ["未分类"]))))
         papers.append(
             LibraryPaper(
                 source="zotero",
                 title=str(row["display_title"] or pdf_path.stem),
                 pdf_path=pdf_path,
-                collection=" / ".join(sorted(set(cols))),
+                collection=" / ".join(cols),
+                collections=cols,
                 modified_at=datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
                 size_mb=round(stat.st_size / (1024 * 1024), 2),
                 item_key=att_key,
@@ -223,6 +259,7 @@ def scan_mendeley_directory(mendeley_dir: Path) -> list[LibraryPaper]:
                 title=title,
                 pdf_path=pdf_path,
                 collection=collection,
+                collections=(collection,),
                 modified_at=datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
                 size_mb=round(stat.st_size / (1024 * 1024), 2),
             )

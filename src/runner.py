@@ -17,16 +17,17 @@ from typing import Callable
 from config import (
     AppConfig,
     BUNDLED_CACHE_DIR,
-    DATA_DIR,
     PROJECT_ROOT,
     _is_loopback_url,
+    get_default_engine_home_dir,
     is_anthropic_endpoint,
     normalize_reasoning_effort,
 )
+from glossary import normalize_babeldoc_lang
 
 
 ENGINE_WORKER_SCRIPT = Path(__file__).resolve().parent / "engine_worker.py"
-ENGINE_HOME_DIR = DATA_DIR / "engine_home"
+ENGINE_HOME_DIR = get_default_engine_home_dir()  # 仅供旧调用方导入
 EVENT_PREFIX = "@@PBT_EVENT@@"
 
 
@@ -44,10 +45,11 @@ def seed_bundled_babeldoc_cache(
         src_candidates.append(bundled_cache_dir)
     else:
         src_candidates.append(BUNDLED_CACHE_DIR)
-        legacy_src = PROJECT_ROOT / "data" / "engine_home" / ".cache" / "babeldoc"
-        src_candidates.append(legacy_src)
+        # 隔离运行时不探测真实用户的旧缓存。显式指定目标的迁移仍支持旧安装目录。
+        if target_cache_dir is not None or not os.environ.get("PBT_DATA_DIR", "").strip():
+            src_candidates.append(PROJECT_ROOT / "data" / "engine_home" / ".cache" / "babeldoc")
 
-    dst_root = target_cache_dir or (ENGINE_HOME_DIR / ".cache" / "babeldoc")
+    dst_root = target_cache_dir or (get_default_engine_home_dir() / ".cache" / "babeldoc")
     dst_root.mkdir(parents=True, exist_ok=True)
     try:
         dst_resolved = dst_root.resolve()
@@ -284,28 +286,50 @@ def resolve_pdf2zh_executable() -> str:
     return "pdf2zh_next"
 
 
-def find_existing_outputs(source_pdf: Path, output_dir: Path) -> tuple[Path | None, Path | None]:
-    """在输出目录中查找该 PDF 对应的已有双语版和单语版文件。"""
+def _find_outputs(
+    source_pdf: Path,
+    output_dir: Path,
+    lang_out: str,
+    before: dict[Path, float] | None = None,
+) -> tuple[Path | None, Path | None]:
+    """仅识别当前源文件的引擎后缀，优先使用语言一致的结果，兼容旧版无语言标记文件。"""
     if not output_dir.is_dir():
         return None, None
-
-    stem = source_pdf.stem.lower()
-    dual_candidates: list[Path] = []
-    mono_candidates: list[Path] = []
+    pattern = re.compile(
+        re.escape(source_pdf.stem)
+        + r"(?:[.-]debug)?(?:[.-]no_watermark)?"
+        + r"(?:[.-](?P<lang>[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*))?"
+        + r"[.-](?P<kind>dual|mono)\.pdf",
+        re.IGNORECASE,
+    )
+    desired = normalize_babeldoc_lang(lang_out).casefold() if lang_out.strip() else ""
+    source = source_pdf.resolve()
+    best: dict[str, tuple[bool, float, Path]] = {}
     for path in output_dir.glob("*.pdf"):
-        if path.resolve() == source_pdf.resolve():
+        match = pattern.fullmatch(path.name)
+        if not match or not path.is_file():
             continue
-        name_lower = path.name.lower()
-        if not name_lower.startswith(stem):
+        lang = match["lang"]
+        if desired and lang and normalize_babeldoc_lang(lang).casefold() != desired:
             continue
-        if ".dual." in name_lower or name_lower.endswith(("-dual.pdf", ".dual.pdf")):
-            dual_candidates.append(path)
-        elif ".mono." in name_lower or name_lower.endswith(("-mono.pdf", ".mono.pdf")):
-            mono_candidates.append(path)
+        resolved = path.resolve()
+        mtime = path.stat().st_mtime
+        if resolved == source or (before is not None and before.get(resolved) == mtime):
+            continue
+        kind = match["kind"].lower()
+        rank = (bool(desired and lang), mtime, path)
+        if kind not in best or rank > best[kind]:
+            best[kind] = rank
+    return (
+        best["dual"][2] if "dual" in best else None,
+        best["mono"][2] if "mono" in best else None,
+    )
 
-    dual_pdf = max(dual_candidates, key=lambda p: p.stat().st_mtime) if dual_candidates else None
-    mono_pdf = max(mono_candidates, key=lambda p: p.stat().st_mtime) if mono_candidates else None
-    return dual_pdf, mono_pdf
+
+def find_existing_outputs(
+    source_pdf: Path, output_dir: Path, lang_out: str = ""
+) -> tuple[Path | None, Path | None]:
+    return _find_outputs(source_pdf, output_dir, lang_out)
 
 
 def snapshot_pdf_mtimes(output_dir: Path) -> dict[Path, float]:
@@ -319,33 +343,9 @@ def detect_new_outputs(
     source_pdf: Path,
     output_dir: Path,
     before_snapshot: dict[Path, float],
+    lang_out: str = "",
 ) -> tuple[Path | None, Path | None]:
-    """结合翻译前后快照，找出本次生成的双语版与中文单语版 PDF。"""
-    if not output_dir.is_dir():
-        return None, None
-
-    changed: list[Path] = []
-    source_resolved = source_pdf.resolve()
-    for path in output_dir.glob("*.pdf"):
-        resolved = path.resolve()
-        if resolved == source_resolved:
-            continue
-        mtime = path.stat().st_mtime
-        if resolved not in before_snapshot or mtime > before_snapshot[resolved] + 1e-6:
-            changed.append(path)
-
-    dual_pdf = None
-    mono_pdf = None
-    for path in sorted(changed, key=lambda p: p.stat().st_mtime, reverse=True):
-        name_lower = path.name.lower()
-        if dual_pdf is None and (".dual." in name_lower or name_lower.endswith("-dual.pdf")):
-            dual_pdf = path
-        elif mono_pdf is None and (".mono." in name_lower or name_lower.endswith("-mono.pdf")):
-            mono_pdf = path
-
-    if dual_pdf is None and mono_pdf is None:
-        return find_existing_outputs(source_pdf, output_dir)
-    return dual_pdf, mono_pdf
+    return _find_outputs(source_pdf, output_dir, lang_out, before_snapshot)
 
 
 def build_pdf2zh_command(
@@ -354,14 +354,26 @@ def build_pdf2zh_command(
     config: AppConfig,
     executable: str | None = None,
 ) -> list[str]:
-    """根据当前应用配置拼装翻译执行器命令行参数（支持 OpenAI 兼容与免 Key Bing）。"""
+    """保留旧版 CLI 接口；实际执行器只使用不含密钥的 worker 参数。"""
+    args, key = _build_worker_args_and_secret(source_pdf, output_dir, config)
+    cmd = [executable or resolve_pdf2zh_executable(), args[0]]
+    if key:
+        cmd.extend(["--openai-api-key", key])
+    cmd.extend(args[1:])
+    return cmd
+
+
+def _build_worker_args_and_secret(
+    source_pdf: Path, output_dir: Path, config: AppConfig
+) -> tuple[list[str], str]:
+    """单独返回密钥，任何参数值（包括形似选项的值）都不参与密钥提取。"""
     profile = config.active_profile()
 
     if not config.keep_dual and not config.keep_mono:
         raise ValueError("双语版与纯中文版不能同时关闭，至少需要保留一种输出。")
 
-    exe = executable or resolve_pdf2zh_executable()
-    cmd: list[str] = [exe, str(source_pdf)]
+    cmd = [str(source_pdf)]
+    secret = ""
 
     if profile.engine_type == "google":
         cmd.append("--google")
@@ -373,15 +385,8 @@ def build_pdf2zh_command(
             raise ValueError("当前 API 配置缺少模型名。")
         if not api_key and not _is_loopback_url(base_url):
             raise ValueError("当前 API 配置缺少 API Key，请先在接口配置中填写。")
-        cmd.extend(
-            [
-                "--openai",
-                "--openai-model",
-                model,
-                "--openai-api-key",
-                api_key or "local-no-key",
-            ]
-        )
+        secret = api_key or "local-no-key"
+        cmd.extend(["--openai", "--openai-model", model])
         if base_url:
             cmd.extend(["--openai-base-url", base_url])
         if is_anthropic_endpoint(base_url, profile.engine_type):
@@ -428,18 +433,17 @@ def build_pdf2zh_command(
     if config.disable_rich_text_translate:
         cmd.append("--disable-rich-text-translate")
 
-    valid_glossaries = [
-        str(Path(p))
-        for p in config.selected_glossaries
-        if Path(p).is_file()
-    ]
-    if valid_glossaries:
-        cmd.extend(["--glossaries", ",".join(valid_glossaries)])
+    if not config.skip_references:
+        cmd.append("--translate-references")
+
+    for path in config.selected_glossaries:
+        if Path(path).is_file():
+            cmd.extend(["--glossary", str(Path(path))])
 
     if profile.engine_type != "google" and config.custom_prompt.strip():
         cmd.extend(["--custom-system-prompt", config.custom_prompt.strip()])
 
-    return cmd
+    return cmd, secret
 
 
 def redact_command_for_log(cmd: list[str]) -> str:
@@ -462,10 +466,18 @@ def redact_command_for_log(cmd: list[str]) -> str:
 class TranslationRunner:
     """可控中止的单任务执行器，将子进程输出实时回调给界面。"""
 
-    def __init__(self) -> None:
+    def __init__(self, cancel_event: threading.Event | None = None) -> None:
+        self._cancel_event = cancel_event
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._cancel_requested = False
+
+    @property
+    def active_worker_pid(self) -> int:
+        """供升级程序等待当前仍存活的翻译子进程。"""
+        with self._lock:
+            proc = self._proc
+            return proc.pid if proc is not None and proc.poll() is None else 0
 
     def _kill_process_tree(self, target: subprocess.Popen[str]) -> None:
         if target.poll() is None:
@@ -529,6 +541,7 @@ class TranslationRunner:
         on_log: Callable[[str], None] | None = None,
         on_raw_log: Callable[[str], None] | None = None,
         on_progress: Callable[[int, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> TranslationResult:
         """同步执行单篇 PDF 翻译（应在后台线程中调用）。"""
         emit = on_log or (lambda _msg: None)
@@ -537,17 +550,31 @@ class TranslationRunner:
         with self._lock:
             self._cancel_requested = False
 
+        batch_events = [ev for ev in (self._cancel_event, cancel_event) if ev is not None]
+
+        def cancelled() -> bool:
+            return self._cancel_requested or any(ev.is_set() for ev in batch_events)
+
+        def cancelled_result() -> TranslationResult:
+            emit("已中止当前论文翻译。")
+            emit_progress(0, "已中止")
+            return TranslationResult(success=False, cancelled=True, error="任务已手动中止")
+
+        if cancelled():
+            return cancelled_result()
         if not source_pdf.is_file():
             return TranslationResult(success=False, error=f"源文件不存在：{source_pdf}")
 
         output_dir = config.effective_output_dir(source_pdf)
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        if config.skip_existing:
-            existing_dual, existing_mono = find_existing_outputs(source_pdf, output_dir)
+        if config.skip_existing and (config.keep_dual or config.keep_mono):
+            existing_dual, existing_mono = find_existing_outputs(source_pdf, output_dir, config.lang_out)
             has_needed = (not config.keep_dual or existing_dual is not None) and (
                 not config.keep_mono or existing_mono is not None
             )
+            if cancelled():
+                return cancelled_result()
             if has_needed:
                 emit(f"已跳过《{source_pdf.name}》：目标目录中已有翻译结果。")
                 emit_progress(100, "已跳过（已有结果）")
@@ -559,35 +586,22 @@ class TranslationRunner:
                 )
 
         try:
-            cli_cmd = build_pdf2zh_command(source_pdf, output_dir, config)
+            worker_args, secret_api_key = _build_worker_args_and_secret(source_pdf, output_dir, config)
         except ValueError as exc:
             return TranslationResult(success=False, error=str(exc))
-
-        # 将真实 API Key 从命令行参数剥离，改经子进程专用环境变量传递，避免操作系统进程列表暴露密钥
-        secret_api_key = ""
-        sanitized_args: list[str] = []
-        idx_arg = 1
-        while idx_arg < len(cli_cmd):
-            tok = cli_cmd[idx_arg]
-            if tok == "--openai-api-key" and idx_arg + 1 < len(cli_cmd):
-                secret_api_key = cli_cmd[idx_arg + 1]
-                idx_arg += 2
-                continue
-            sanitized_args.append(tok)
-            idx_arg += 1
 
         # 通过内置流式执行器调用（打包后优先调用 _internal/pbt_worker.exe，保持外层目录清爽）
         if getattr(sys, "frozen", False):
             exe_dir = Path(sys.executable).resolve().parent
             internal_worker = exe_dir / "_internal" / "pbt_worker.exe"
             worker_exe = internal_worker if internal_worker.is_file() else (exe_dir / "pbt_worker.exe")
-            worker_cmd = [str(worker_exe), *sanitized_args]
+            worker_cmd = [str(worker_exe), *worker_args]
         else:
             worker_cmd = [
                 resolve_python_console_executable(),
                 "-u",
                 str(ENGINE_WORKER_SCRIPT),
-                *sanitized_args,
+                *worker_args,
             ]
 
         before_snapshot = snapshot_pdf_mtimes(output_dir)
@@ -598,9 +612,11 @@ class TranslationRunner:
         emit_progress(3, "正在启动翻译引擎...")
 
         # 绑定独立缓存目录（安装版位于 %LOCALAPPDATA%\PaperTranslator\engine_home，开发版位于 data/engine_home）
-        ENGINE_HOME_DIR.mkdir(parents=True, exist_ok=True)
-        (ENGINE_HOME_DIR / ".cache" / "babeldoc").mkdir(parents=True, exist_ok=True)
-        (ENGINE_HOME_DIR / ".config" / "pdf2zh").mkdir(parents=True, exist_ok=True)
+        if cancelled():
+            return cancelled_result()
+        engine_home = get_default_engine_home_dir()
+        (engine_home / ".cache" / "babeldoc").mkdir(parents=True, exist_ok=True)
+        (engine_home / ".config" / "pdf2zh").mkdir(parents=True, exist_ok=True)
         seed_bundled_babeldoc_cache()
 
         env = os.environ.copy()
@@ -608,8 +624,9 @@ class TranslationRunner:
         env["PYTHONUTF8"] = "1"
         env["COLUMNS"] = "240"
         env["TERM"] = "dumb"
-        env["USERPROFILE"] = str(ENGINE_HOME_DIR)
-        env["HOME"] = str(ENGINE_HOME_DIR)
+        env["USERPROFILE"] = str(engine_home)
+        env["HOME"] = str(engine_home)
+        env.pop("PBT_OPENAI_API_KEY", None)
         if secret_api_key:
             env["PBT_OPENAI_API_KEY"] = secret_api_key
 
@@ -617,11 +634,8 @@ class TranslationRunner:
         if sys.platform == "win32":
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-        with self._lock:
-            if self._cancel_requested:
-                emit("已中止当前论文翻译。")
-                emit_progress(0, "已中止")
-                return TranslationResult(success=False, cancelled=True, error="任务已手动中止")
+        if cancelled():
+            return cancelled_result()
 
         try:
             proc = subprocess.Popen(
@@ -637,21 +651,17 @@ class TranslationRunner:
         except OSError as exc:
             return TranslationResult(success=False, error=f"无法启动翻译进程：{exc}")
 
-        abort_immediately = False
         with self._lock:
-            if self._cancel_requested:
-                abort_immediately = True
-            else:
-                self._proc = proc
-        if abort_immediately:
-            self._kill_process_tree(proc)
-            try:
-                proc.wait(timeout=2)
-            except Exception:
-                pass
-            emit("已中止当前论文翻译。")
-            emit_progress(0, "已中止")
-            return TranslationResult(success=False, cancelled=True, error="任务已手动中止")
+            self._proc = proc
+
+        # worker 可能长时间没有输出。外部事件也要能唤醒阻塞在 readline 的线程。
+        done = threading.Event()
+
+        def watch_batch() -> None:
+            while not done.wait(0.1):
+                if any(ev.is_set() for ev in batch_events):
+                    self._kill_process_tree(proc)
+                    return
 
         last_lines: list[str] = []
         last_stage_logged = ""
@@ -664,66 +674,77 @@ class TranslationRunner:
 
         try:
             assert proc.stdout is not None
+            if cancelled():
+                self._kill_process_tree(proc)
+            elif batch_events:
+                threading.Thread(target=watch_batch, daemon=True).start()
             try:
                 for raw_line in proc.stdout:
+                    if cancelled():
+                        self._kill_process_tree(proc)
+                        break
                     line = raw_line.rstrip()
                     if not line:
                         continue
 
                     evt = parse_worker_event_line(line)
                     if evt is not None:
-                        etype = evt.get("type", "")
-                        if etype == "stage":
-                            zh_stage = translate_stage_name(str(evt.get("stage", "")))
-                            pct = int(float(evt.get("overall_progress", current_pct)))
-                            current_pct = max(current_pct, min(99, pct))
-                            emit(f"{zh_stage}...")
-                            emit_progress(current_pct, f"{zh_stage}...")
-                        elif etype in ("progress_start", "progress_update", "progress_end"):
-                            raw_stage = str(evt.get("stage", ""))
-                            zh_stage = translate_stage_name(raw_stage)
-                            cur = int(evt.get("stage_current", 0) or 0)
-                            total = int(evt.get("stage_total", 0) or 0)
-                            overall = int(round(float(evt.get("overall_progress", current_pct) or 0)))
-                            current_pct = max(current_pct, min(99, overall))
-                            detail = f"{zh_stage}（{cur}/{total}）" if total > 0 else zh_stage
-                            emit_progress(current_pct, detail)
+                        try:
+                            etype = evt.get("type", "")
+                            if etype == "stage":
+                                zh_stage = translate_stage_name(str(evt.get("stage", "")))
+                                pct = int(float(evt.get("overall_progress", current_pct)))
+                                current_pct = max(current_pct, min(99, pct))
+                                emit(f"{zh_stage}...")
+                                emit_progress(current_pct, f"{zh_stage}...")
+                            elif etype in ("progress_start", "progress_update", "progress_end"):
+                                raw_stage = str(evt.get("stage", ""))
+                                zh_stage = translate_stage_name(raw_stage)
+                                cur = int(evt.get("stage_current", 0) or 0)
+                                total = int(evt.get("stage_total", 0) or 0)
+                                overall = int(round(float(evt.get("overall_progress", current_pct) or 0)))
+                                current_pct = max(current_pct, min(99, overall))
+                                detail = f"{zh_stage}（{cur}/{total}）" if total > 0 else zh_stage
+                                emit_progress(current_pct, detail)
 
-                            if zh_stage != last_stage_logged:
-                                start_text = (
-                                    f"[{current_pct}%] {zh_stage}（共 {total} 项）"
-                                    if total > 0
-                                    else f"[{current_pct}%] {zh_stage}"
-                                )
-                                emit(start_text)
-                                last_stage_logged = zh_stage
-                                last_milestone_bucket = 0
-                            elif etype == "progress_end" and total > 0:
-                                emit(f"[{current_pct}%] 已完成：{zh_stage}（{total}/{total}）")
-                                last_milestone_bucket = 4
-                            elif total >= 40 and cur > 0:
-                                bucket = int((cur * 4) / total)
-                                if 1 <= bucket <= 3 and bucket > last_milestone_bucket:
-                                    emit(f"[{current_pct}%] {zh_stage}（{cur}/{total}）")
-                                    last_milestone_bucket = bucket
-                        elif etype == "info":
-                            msg = str(evt.get("message", "")).strip()
-                            if msg:
-                                emit(msg)
-                        elif etype == "finish":
-                            if evt.get("dual_pdf"):
-                                reported_dual = Path(str(evt["dual_pdf"]))
-                            if evt.get("mono_pdf"):
-                                reported_mono = Path(str(evt["mono_pdf"]))
-                            reported_seconds = float(evt.get("total_seconds", 0.0) or 0.0)
-                        elif etype == "error":
-                            err_text = translate_error_message(str(evt.get("error", "未知错误")))
-                            details = str(evt.get("details", "")).strip()
-                            if details and details.lower() not in err_text.lower() and "scanned pdf" not in details.lower():
-                                reported_error = f"{err_text}（{details}）"
-                            else:
-                                reported_error = err_text
-                            emit(f"[翻译报错] {reported_error}")
+                                if zh_stage != last_stage_logged:
+                                    start_text = (
+                                        f"[{current_pct}%] {zh_stage}（共 {total} 项）"
+                                        if total > 0
+                                        else f"[{current_pct}%] {zh_stage}"
+                                    )
+                                    emit(start_text)
+                                    last_stage_logged = zh_stage
+                                    last_milestone_bucket = 0
+                                elif etype == "progress_end" and total > 0:
+                                    emit(f"[{current_pct}%] 已完成：{zh_stage}（{total}/{total}）")
+                                    last_milestone_bucket = 4
+                                elif total >= 40 and cur > 0:
+                                    bucket = int((cur * 4) / total)
+                                    if 1 <= bucket <= 3 and bucket > last_milestone_bucket:
+                                        emit(f"[{current_pct}%] {zh_stage}（{cur}/{total}）")
+                                        last_milestone_bucket = bucket
+                            elif etype == "info":
+                                msg = str(evt.get("message", "")).strip()
+                                if msg:
+                                    emit(msg)
+                            elif etype == "finish":
+                                if evt.get("dual_pdf"):
+                                    reported_dual = Path(str(evt["dual_pdf"]))
+                                if evt.get("mono_pdf"):
+                                    reported_mono = Path(str(evt["mono_pdf"]))
+                                reported_seconds = float(evt.get("total_seconds", 0.0) or 0.0)
+                            elif etype == "error":
+                                err_text = translate_error_message(str(evt.get("error", "未知错误")))
+                                details = str(evt.get("details", "")).strip()
+                                if details and details.lower() not in err_text.lower() and "scanned pdf" not in details.lower():
+                                    reported_error = f"{err_text}（{details}）"
+                                else:
+                                    reported_error = err_text
+                                emit(f"[翻译报错] {reported_error}")
+                        except (ValueError, TypeError, OverflowError):
+                            # 非法数值只影响当前事件，继续排空输出管道。
+                            pass
                         continue
 
                     emit_raw(line)
@@ -739,19 +760,31 @@ class TranslationRunner:
                         emit(f"[{current_pct}%] {friendly}")
                         emit_progress(current_pct, friendly)
                         last_stage_logged = friendly
-            except (ValueError, OSError):
-                # 强杀进程并关闭 stdout 管道时会触发读取中断，属正常中止路径
-                pass
-            rc = proc.wait()
+            except Exception as exc:
+                if not cancelled():
+                    reported_error = f"读取翻译进程输出失败：{exc}"
+                    self._kill_process_tree(proc)
+            try:
+                rc = proc.wait(timeout=2 if cancelled() or reported_error else 15)
+            except subprocess.TimeoutExpired:
+                self._kill_process_tree(proc)
+                reported_error = reported_error or "翻译进程退出超时"
+                try:
+                    rc = proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    rc = -1
         finally:
+            done.set()
             with self._lock:
-                cancelled = self._cancel_requested
                 self._proc = None
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except (OSError, ValueError):
+                    pass  # 取消线程可能已关闭管道
 
-        if cancelled:
-            emit("已中止当前论文翻译。")
-            emit_progress(0, "已中止")
-            return TranslationResult(success=False, cancelled=True, error="任务已手动中止")
+        if cancelled():
+            return cancelled_result()
 
         if rc != 0 or reported_error:
             err_msg = reported_error or f"退出码 {rc}：{' | '.join(last_lines[-3:])}"
@@ -763,18 +796,28 @@ class TranslationRunner:
                 error=err_msg,
             )
 
-        dual_pdf = reported_dual if (reported_dual and reported_dual.is_file()) else None
-        mono_pdf = reported_mono if (reported_mono and reported_mono.is_file()) else None
-        if dual_pdf is None and mono_pdf is None:
-            dual_pdf, mono_pdf = detect_new_outputs(source_pdf, output_dir, before_snapshot)
+        def reported_file(path: Path | None) -> Path | None:
+            if path and path.suffix.lower() == ".pdf" and path.is_file() and path.resolve() != source_pdf.resolve():
+                return path
+            return None
 
-        if dual_pdf is None and mono_pdf is None:
-            emit("翻译进程已结束，但未在输出目录找到新生成的 PDF。")
-            emit_progress(0, "未找到产出文件")
-            return TranslationResult(
-                success=False,
-                error="翻译进程已结束，但未在输出目录检测到生成的 PDF 文件。",
-            )
+        dual_pdf = reported_file(reported_dual)
+        mono_pdf = reported_file(reported_mono)
+        if (config.keep_dual and not dual_pdf) or (config.keep_mono and not mono_pdf):
+            new_dual, new_mono = detect_new_outputs(source_pdf, output_dir, before_snapshot, config.lang_out)
+            dual_pdf = dual_pdf or new_dual
+            mono_pdf = mono_pdf or new_mono
+
+        missing = []
+        if config.keep_dual and not dual_pdf:
+            missing.append("双语版")
+        if config.keep_mono and not mono_pdf:
+            missing.append("单语版")
+        if missing:
+            error = f"翻译进程已结束，但未检测到新生成的{'、'.join(missing)} PDF。"
+            emit(error)
+            emit_progress(0, "缺少产出文件")
+            return TranslationResult(success=False, error=error)
 
         out_name = (dual_pdf or mono_pdf).name
         cost_text = f"（耗时 {reported_seconds:.1f} 秒）" if reported_seconds > 0 else ""

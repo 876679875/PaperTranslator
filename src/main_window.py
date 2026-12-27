@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import copy
+import csv
 import html
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -14,10 +14,12 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QPoint, QSignalBlocker, Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -71,8 +73,6 @@ from bridge_server import BridgeJob, BridgeJobStore, LocalBridgeServer
 from config import (
     APP_VERSION,
     ASSETS_DIR,
-    DEFAULT_CONFIG_PATH,
-    GLOSSARY_DIR,
     PROJECT_ROOT,
     REASONING_EFFORT_OPTIONS,
     ApiProfile,
@@ -83,6 +83,7 @@ from config import (
     fetch_openai_models,
     get_default_config_path,
     get_default_data_dir,
+    get_default_glossary_dir,
     load_config,
     normalize_reasoning_effort,
     sanitize_error_text,
@@ -189,29 +190,44 @@ class QueueWorkerThread(QThread):
         super().__init__(parent)
         self._get_next_task = get_next_task
         self._get_config = get_config
-        self._runner = TranslationRunner()
-        self._stop_all = False
+        self._cancel_event = threading.Event()
+        self._runner = TranslationRunner(cancel_event=self._cancel_event)
+
+    @property
+    def active_worker_pid(self) -> int:
+        return self._runner.active_worker_pid
+
+    @property
+    def stop_requested(self) -> bool:
+        return self._cancel_event.is_set()
 
     def stop_processing(self) -> None:
-        self._stop_all = True
+        self._cancel_event.set()
         self._runner.cancel()
 
     def run(self) -> None:
-        while not self._stop_all:
+        while not self._cancel_event.is_set():
             task: QueueTask | None = self._get_next_task()
             if task is None:
                 break
-            self.task_started.emit(task.task_id)
-            config: AppConfig = self._get_config()
-            result = self._runner.run_single(
-                source_pdf=task.pdf_path,
-                config=config,
-                on_log=self.log_line.emit,
-                on_raw_log=self.raw_log_line.emit,
-                on_progress=self.progress_updated.emit,
-            )
+            try:
+                self.task_started.emit(task.task_id)
+                config: AppConfig = self._get_config()
+                if self._cancel_event.is_set():
+                    result = TranslationResult(success=False, cancelled=True, error="任务已手动中止")
+                else:
+                    result = self._runner.run_single(
+                        source_pdf=task.pdf_path,
+                        config=config,
+                        on_log=self.log_line.emit,
+                        on_raw_log=self.raw_log_line.emit,
+                        on_progress=self.progress_updated.emit,
+                    )
+            except Exception as exc:
+                result = TranslationResult(success=False, error=str(exc))
             self.task_finished.emit(task.task_id, result)
             if result.cancelled:
+                self._cancel_event.set()
                 break
 
 
@@ -220,7 +236,7 @@ _RETAINED_THREADS: list[QThread] = []
 
 def _retain_thread_until_finished(thread: QThread) -> None:
     """在后台线程完全退出前保持 Python 引用，避免 Qt 析构运行中的 QThread 引发崩溃。"""
-    if not thread.isRunning():
+    if thread in _RETAINED_THREADS:
         return
     _RETAINED_THREADS.append(thread)
 
@@ -231,6 +247,25 @@ def _retain_thread_until_finished(thread: QThread) -> None:
             pass
 
     thread.finished.connect(_cleanup)
+    # wait() 超时后到连接信号前，线程也可能已经退出。
+    if not thread.isRunning():
+        _cleanup()
+
+
+def _wait_for_thread(thread: QThread, timeout_ms: int) -> None:
+    if QApplication.platformName() == "offscreen":
+        timeout_ms = 0
+    if not thread.wait(timeout_ms):
+        thread.setParent(None)
+        _retain_thread_until_finished(thread)
+
+
+def _quit_when_threads_finish() -> None:
+    """退出前继续处理 Qt 事件，让超时的后台线程完成清理。"""
+    if _RETAINED_THREADS:
+        QTimer.singleShot(100, _quit_when_threads_finish)
+    else:
+        QApplication.quit()
 
 
 class _UpdateCheckWorker(QThread):
@@ -387,9 +422,11 @@ class UpdateDialog(QDialog):
         info: UpdateInfo,
         github_mirror: str = "",
         parent: QWidget | None = None,
+        get_worker_pid: Callable[[], int] | None = None,
     ) -> None:
         super().__init__(parent)
         self._info = info
+        self._get_worker_pid = get_worker_pid
         self._github_mirror = github_mirror
         self._dl_worker: _UpdateDownloadWorker | None = None
         self._download_generation = 0
@@ -604,6 +641,7 @@ class UpdateDialog(QDialog):
                     installer_path,
                     expected_sha256=self._info.selected_asset.sha256,
                     verify_hash_now=False,
+                    worker_pid=self._get_worker_pid() if self._get_worker_pid else 0,
                 )
                 self.accept()
                 self.install_ready.emit()
@@ -694,6 +732,19 @@ def apply_light_theme(app: QApplication) -> None:
     app.setPalette(palette)
 
 
+@contextmanager
+def _atomic_output(target: Path) -> Iterator[Path]:
+    """先关闭同目录临时文件句柄，允许 Windows 下的写入方重新打开并替换文件。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as f:
+        temp_path = Path(f.name)
+    try:
+        yield temp_path
+        os.replace(temp_path, target)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
 def _ensure_spin_arrow_icons() -> tuple[str, str, str, str]:
     """生成 QSpinBox 上下箭头透明 PNG 图标（正常/禁用态），避免 Qt 样式表下箭头消失且不依赖 QtSvg。"""
     specs = (
@@ -712,7 +763,7 @@ def _ensure_spin_arrow_icons() -> tuple[str, str, str, str]:
             paths: list[str] = []
             for filename, is_up, color_hex in specs:
                 out_path = cache_dir / filename
-                if not out_path.is_file() or out_path.stat().st_size == 0:
+                if not out_path.is_file() or QPixmap(str(out_path)).isNull():
                     pm = QPixmap(16, 16)
                     pm.fill(Qt.GlobalColor.transparent)
                     painter = QPainter(pm)
@@ -725,8 +776,9 @@ def _ensure_spin_arrow_icons() -> tuple[str, str, str, str]:
                         poly = QPolygon([QPoint(3, 5), QPoint(13, 5), QPoint(8, 12)])
                     painter.drawPolygon(poly)
                     painter.end()
-                    if not pm.save(str(out_path), "PNG"):
-                        raise OSError(f"无法写入图标文件: {out_path}")
+                    with _atomic_output(out_path) as temp_path:
+                        if not pm.save(str(temp_path), "PNG"):
+                            raise OSError(f"无法写入图标文件: {out_path}")
                 paths.append(out_path.as_posix())
             return paths[0], paths[1], paths[2], paths[3]
         except OSError:
@@ -746,12 +798,19 @@ def open_path_in_os(path: Path) -> None:
         subprocess.Popen(["xdg-open", str(path)])
 
 
+@dataclass(frozen=True, repr=False)
+class _ApiRequestContext:
+    sequence: int
+    revision: int
+    fingerprint: tuple[str, str, str, str, str]
+
+
 class MainWindow(QMainWindow):
     """论文双语翻译桌面主界面。"""
 
     bridge_job_received = Signal(object)
-    connection_tested = Signal(bool, str)
-    models_fetched = Signal(str, int, bool, list, str, bool)
+    connection_tested = Signal(object, bool, str)
+    models_fetched = Signal(object, bool, list, str, bool)
 
     def __init__(self) -> None:
         super().__init__()
@@ -764,8 +823,11 @@ class MainWindow(QMainWindow):
                 break
 
         self.config: AppConfig = load_config()
+        self._loading_config = False
         self._active_batch_config: AppConfig | None = None
         self._models_fetch_seq: int = 0
+        self._connection_test_seq = 0
+        self._api_revision = 0
         self.history_store: HistoryStore | None = None
         self._history_init_error: str = ""
         try:
@@ -795,7 +857,7 @@ class MainWindow(QMainWindow):
         self._tray: QSystemTrayIcon | None = None
         self._update_worker: _UpdateCheckWorker | None = None
         self._update_check_silent = False
-        self._update_dialog_open = False
+        self._update_dialog: UpdateDialog | None = None
 
         self.bridge_job_received.connect(self._on_bridge_job_received)
         self.connection_tested.connect(self._on_connection_tested)
@@ -1177,6 +1239,7 @@ class MainWindow(QMainWindow):
             "开启 --disable-rich-text-translate，避免英文单词被富文本标签拆碎错位（如 Sp...eed）。"
         )
         self.chk_auto_extract_glossary = QCheckBox("自动提取术语(较慢)")
+        self.chk_skip_references = QCheckBox("跳过参考文献与页眉（保留原文）")
         self.chk_auto_extract_glossary.setToolTip(
             "默认关闭以大幅提速；勾选后会在翻译前先调用大模型扫描全文提取术语，耗时与费用会翻倍。"
             "关闭不影响你手动勾选的 CSV 专业术语表。"
@@ -1188,6 +1251,7 @@ class MainWindow(QMainWindow):
             self.chk_split_short_lines,
             self.chk_disable_rich_text,
             self.chk_auto_extract_glossary,
+            self.chk_skip_references,
         ):
             row3.addWidget(chk)
         row3.addStretch()
@@ -1532,6 +1596,8 @@ class MainWindow(QMainWindow):
 
         self.edit_prof_env = QLineEdit()
         self.edit_prof_env.setPlaceholderText("可选，如 DEEPSEEK_API_KEY / ANTHROPIC_API_KEY")
+        for edit in (self.edit_prof_url, self.edit_prof_key, self.edit_prof_env):
+            edit.textChanged.connect(self._invalidate_api_requests)
 
         self.combo_reasoning_effort = QComboBox()
         for code, label in REASONING_EFFORT_OPTIONS:
@@ -1569,9 +1635,10 @@ class MainWindow(QMainWindow):
         form.addRow("备用环境变量：", self.edit_prof_env)
         api_layout.addLayout(form)
 
-        self.api_status_hint = QLabel(
+        self._default_api_hint = (
             "各服务商独立保存 Key、模型与思考强度，已填 Key 会在下拉框标注 ✓ 已配 Key；支持 OpenAI 兼容与 Anthropic 原生协议。"
         )
+        self.api_status_hint = QLabel(self._default_api_hint)
         self.api_status_hint.setStyleSheet("color: #57606a; font-size: 12px;")
         self.api_status_hint.setWordWrap(True)
         api_layout.addWidget(self.api_status_hint)
@@ -1757,6 +1824,15 @@ class MainWindow(QMainWindow):
             combo.setCurrentIndex(idx)
 
     def _load_config_to_ui(self) -> None:
+        was_loading = self._loading_config
+        self._loading_config = True
+        try:
+            with QSignalBlocker(self.chk_mendeley_watch):
+                self._populate_config_fields()
+        finally:
+            self._loading_config = was_loading
+
+    def _populate_config_fields(self) -> None:
         self.edit_output_dir.setText(self.config.output_dir)
         self.chk_mendeley_watch.setChecked(self.config.use_mendeley_watch_dir)
         self._set_combo_by_code(self.combo_lang_in, self.config.lang_in, "en")
@@ -1771,6 +1847,7 @@ class MainWindow(QMainWindow):
         self.chk_split_short_lines.setChecked(self.config.split_short_lines)
         self.chk_disable_rich_text.setChecked(self.config.disable_rich_text_translate)
         self.chk_auto_extract_glossary.setChecked(self.config.auto_extract_glossary)
+        self.chk_skip_references.setChecked(self.config.skip_references)
 
         self.edit_zotero_dir.setText(self.config.zotero_data_dir)
         self.edit_mendeley_src.setText(self.config.mendeley_source_dir)
@@ -1799,21 +1876,27 @@ class MainWindow(QMainWindow):
                 self.combo_profile.setItemText(i, self._format_profile_combo_label(prof))
 
     def _reload_profile_combo(self) -> None:
-        self.combo_profile.blockSignals(True)
-        self.combo_profile.clear()
-        active_idx = 0
-        for i, prof in enumerate(self.config.profiles):
-            self.combo_profile.addItem(self._format_profile_combo_label(prof), prof.id)
-            if prof.id == self.config.active_profile_id:
-                active_idx = i
-        self.combo_profile.setCurrentIndex(active_idx)
-        self.combo_profile.blockSignals(False)
+        with QSignalBlocker(self.combo_profile):
+            self.combo_profile.clear()
+            active_idx = 0
+            for i, prof in enumerate(self.config.profiles):
+                self.combo_profile.addItem(self._format_profile_combo_label(prof), prof.id)
+                if prof.id == self.config.active_profile_id:
+                    active_idx = i
+            self.combo_profile.setCurrentIndex(active_idx)
         self._load_active_profile_fields()
 
     def _load_active_profile_fields(self) -> None:
         prof = self.config.active_profile()
         is_keyless = prof.engine_type == "google"
-        self.edit_prof_url.setText(prof.base_url)
+        self._invalidate_api_requests()
+        for edit, value in (
+            (self.edit_prof_url, prof.base_url),
+            (self.edit_prof_key, prof.api_key),
+            (self.edit_prof_env, prof.api_key_env),
+        ):
+            with QSignalBlocker(edit):
+                edit.setText(value)
         self.combo_prof_model.blockSignals(True)
         self.combo_prof_model.clear()
         choices: list[str] = []
@@ -1826,8 +1909,6 @@ class MainWindow(QMainWindow):
             self.combo_prof_model.addItems(choices)
             self.combo_prof_model.setCurrentText(prof.model or choices[0])
         self.combo_prof_model.blockSignals(False)
-        self.edit_prof_key.setText(prof.api_key)
-        self.edit_prof_env.setText(prof.api_key_env)
         self.spin_qps.setValue(prof.qps)
         self.spin_timeout.setValue(max(10, min(300, int(getattr(prof, "timeout", 90) or 90))))
         r_idx = self.combo_reasoning_effort.findData(
@@ -1859,6 +1940,8 @@ class MainWindow(QMainWindow):
         self.engine_status_label.setText(f"当前翻译引擎：{prof.name}")
 
     def _save_ui_to_config(self) -> AppConfig:
+        if self._loading_config:
+            return self.config
         prof = self.config.active_profile()
         if prof.engine_type != "google":
             prof.base_url = self.edit_prof_url.text().strip()
@@ -1885,6 +1968,7 @@ class MainWindow(QMainWindow):
         self.config.split_short_lines = self.chk_split_short_lines.isChecked()
         self.config.disable_rich_text_translate = self.chk_disable_rich_text.isChecked()
         self.config.auto_extract_glossary = self.chk_auto_extract_glossary.isChecked()
+        self.config.skip_references = self.chk_skip_references.isChecked()
 
         self.config.zotero_data_dir = self.edit_zotero_dir.text().strip()
         self.config.mendeley_source_dir = self.edit_mendeley_src.text().strip()
@@ -1961,10 +2045,12 @@ class MainWindow(QMainWindow):
 
         with self._tasks_lock:
             for existing in self.tasks:
+                if bridge_job_id and existing.bridge_job_id == bridge_job_id:
+                    return False
                 if (
-                    existing.pdf_path.resolve() == resolved
+                    bridge_job_id is None
                     and existing.status in ("等待中", "翻译中")
-                    and bridge_job_id is None
+                    and existing.pdf_path == resolved
                 ):
                     return False
             task = QueueTask(
@@ -2032,15 +2118,26 @@ class MainWindow(QMainWindow):
             self._enqueue_dropped_paths([folder])
 
     def _on_remove_selected(self) -> None:
-        rows = sorted(
-            {idx.row() for idx in self.queue_table.selectionModel().selectedRows()},
-            reverse=True,
-        )
+        rows = {idx.row() for idx in self.queue_table.selectionModel().selectedRows()}
+        self._remove_queue_tasks(rows)
+
+    def _remove_queue_tasks(self, rows: set[int] | None = None) -> int:
+        removed = []
         with self._tasks_lock:
-            for r in rows:
-                if 0 <= r < len(self.tasks) and self.tasks[r].status != "翻译中":
-                    self.tasks.pop(r)
+            kept = []
+            for row, task in enumerate(self.tasks):
+                if task.status != "翻译中" and (rows is None or row in rows):
+                    removed.append(task)
+                else:
+                    kept.append(task)
+            self.tasks = kept
+        for task in removed:
+            if task.bridge_job_id and task.status == "等待中":
+                job = self.bridge_store.get(task.bridge_job_id)
+                if job and job.status in ("queued", "running"):
+                    self.bridge_store.update(job.job_id, status="cancelled", message="已从队列移除")
         self._refresh_queue_table()
+        return len(removed)
 
     def _on_clear_finished(self) -> None:
         with self._tasks_lock:
@@ -2051,11 +2148,7 @@ class MainWindow(QMainWindow):
 
     def _on_clear_all_tasks(self) -> None:
         """清空当前队列中所有非运行中的任务。"""
-        with self._tasks_lock:
-            before = len(self.tasks)
-            self.tasks = [t for t in self.tasks if t.status == "翻译中"]
-            removed = before - len(self.tasks)
-        self._refresh_queue_table()
+        removed = self._remove_queue_tasks()
         if removed:
             self._append_log(f"[队列] 已清空 {removed} 条列表记录。")
 
@@ -2189,14 +2282,22 @@ class MainWindow(QMainWindow):
         elif col == 3:
             QMessageBox.information(self, "提示", "该条目尚未生成翻译后 PDF；双击“论文文件名”或“源文件路径”可打开原版 PDF。")
 
-    def _get_next_pending_task(self) -> QueueTask | None:
+    def _has_pending_task(self) -> bool:
+        with self._tasks_lock:
+            return any(task.status == "等待中" for task in self.tasks)
+
+    def _claim_next_pending_task(self) -> QueueTask | None:
         with self._tasks_lock:
             for task in self.tasks:
                 if task.status == "等待中":
+                    task.status = "翻译中"
                     return task
         return None
 
     def _start_queue(self) -> None:
+        # 即使线程已退出，也要先等 GUI 消费本批次的结果和 finished 信号。
+        if self._shutting_down or self._worker is not None:
+            return
         cfg = self._save_ui_to_config()
         if not cfg.keep_dual and not cfg.keep_mono:
             QMessageBox.warning(self, "参数错误", "请至少勾选“双语版”或“纯中文版”之一。")
@@ -2221,11 +2322,8 @@ class MainWindow(QMainWindow):
                     self.tabs.setCurrentIndex(3)
                 return
 
-        if self._worker is not None and self._worker.isRunning():
-            return
-
         # 如果没有等待中任务，但有失败或已中止任务，自动重置并重新开始
-        if self._get_next_pending_task() is None:
+        if not self._has_pending_task():
             retried = self._reset_retryable_tasks(selected_only=False)
             if retried > 0:
                 self._append_log(f"[队列] 已自动重置 {retried} 篇失败/中止任务，重新开始翻译。")
@@ -2240,7 +2338,7 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
         self._worker = QueueWorkerThread(
-            get_next_task=self._get_next_pending_task,
+            get_next_task=self._claim_next_pending_task,
             get_config=lambda snap=batch_cfg_snapshot: snap,
             parent=self,
         )
@@ -2249,11 +2347,12 @@ class MainWindow(QMainWindow):
         self._worker.progress_updated.connect(self._on_progress_updated)
         self._worker.task_started.connect(self._on_task_started)
         self._worker.task_finished.connect(self._on_task_finished)
-        self._worker.finished.connect(self._on_worker_finished)
+        self._worker.finished.connect(self._on_queue_thread_finished)
+        self._worker.finished.connect(self._worker.deleteLater)
         self._worker.start()
 
     def _stop_queue(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
+        if self._worker is not None:
             self._append_log("[用户] 正在中止当前翻译任务...")
             self._worker.stop_processing()
 
@@ -2265,7 +2364,6 @@ class MainWindow(QMainWindow):
         with self._tasks_lock:
             for task in self.tasks:
                 if task.task_id == task_id:
-                    task.status = "翻译中"
                     if task.bridge_job_id:
                         self.bridge_store.update(
                             task.bridge_job_id, status="running", message="pdf2zh-next 正在处理"
@@ -2288,7 +2386,6 @@ class MainWindow(QMainWindow):
             if target_task:
                 target_task.dual_pdf = result.dual_pdf
                 target_task.mono_pdf = result.mono_pdf
-                target_task.error = result.error
                 if result.cancelled:
                     target_task.status = "已中止"
                     hist_status = "cancelled"
@@ -2321,29 +2418,17 @@ class MainWindow(QMainWindow):
                 }
 
                 if target_task.bridge_job_id:
-                    if result.cancelled:
-                        self.bridge_store.update(
-                            target_task.bridge_job_id,
-                            status="cancelled",
-                            message="已中止",
-                            error=result.error,
-                        )
-                    elif result.success:
-                        self.bridge_store.update(
-                            target_task.bridge_job_id,
-                            status="done",
-                            message="翻译完成",
-                            dual_pdf=str(result.dual_pdf) if result.dual_pdf else "",
-                            mono_pdf=str(result.mono_pdf) if result.mono_pdf else "",
-                            attach_mono=self.config.keep_mono,
-                        )
-                    else:
-                        self.bridge_store.update(
-                            target_task.bridge_job_id,
-                            status="failed",
-                            message="翻译失败",
-                            error=result.error,
-                        )
+                    # 已跳过表示复用现有译文，插件仍需按成功处理。
+                    status = "done" if hist_status == "skipped" else hist_status
+                    self.bridge_store.update(
+                        target_task.bridge_job_id,
+                        status=status,
+                        message={"done": "翻译完成", "failed": "翻译失败", "cancelled": "已中止"}[status],
+                        dual_pdf=history_payload["dual_pdf"] if status == "done" else "",
+                        mono_pdf=history_payload["mono_pdf"] if status == "done" else "",
+                        attach_mono=status == "done" and used_cfg.keep_mono,
+                        error=safe_error,
+                    )
         if history_payload is not None and self.history_store is not None:
             try:
                 self.history_store.add(**history_payload)
@@ -2352,13 +2437,23 @@ class MainWindow(QMainWindow):
                 self._append_log(f"[历史] 写入翻译历史失败：{exc}")
         self._refresh_queue_table()
 
-    def _on_worker_finished(self) -> None:
+    @Slot()
+    def _on_queue_thread_finished(self) -> None:
+        self._on_worker_finished(self.sender())
+
+    def _on_worker_finished(self, worker: QueueWorkerThread) -> None:
+        if worker is not self._worker:
+            return
+        self._worker = None
+        self._active_batch_config = None
         self._elapsed_timer.stop()
         self._task_start_monotonic = None
         self._refresh_progress_label()
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self._append_log("[队列] 当前批次处理结束。")
+        if not self._shutting_down and not worker.stop_requested and self._has_pending_task():
+            QTimer.singleShot(0, self._start_queue)
 
     # ------------------------------------------------------------------
     # Zotero 桥接服务
@@ -2388,15 +2483,27 @@ class MainWindow(QMainWindow):
             self.bridge_server = None
 
     def _on_bridge_job_received(self, job: BridgeJob) -> None:
+        if self._shutting_down:
+            self.bridge_store.update(job.job_id, status="cancelled", message="程序正在退出")
+            return
         self._append_log(f"[Zotero] 收到插件提交任务：{job.title}")
-        self._enqueue_pdf(
-            pdf_path=Path(job.pdf_path),
-            title=job.title,
-            source="Zotero插件",
-            bridge_job_id=job.job_id,
-        )
+        try:
+            added = self._enqueue_pdf(
+                pdf_path=Path(job.pdf_path),
+                title=job.title,
+                source="Zotero插件",
+                bridge_job_id=job.job_id,
+            )
+        except (OSError, RuntimeError, ValueError):
+            added = False
+        if not added:
+            with self._tasks_lock:
+                if any(t.bridge_job_id == job.job_id for t in self.tasks):
+                    return
+            self.bridge_store.update(job.job_id, status="failed", message="PDF 文件无效或已移走，无法入队")
+            return
         # 自动启动队列，让 Zotero 右键真正做到一键完成
-        if self._worker is None or not self._worker.isRunning():
+        if self._worker is None:
             self._start_queue()
 
     def _on_restart_bridge(self) -> None:
@@ -2450,7 +2557,7 @@ class MainWindow(QMainWindow):
         filtered = [
             p
             for p in self.zotero_papers
-            if (col_filter == "全部分类" or col_filter in p.collection)
+            if (col_filter == "全部分类" or col_filter in (p.collections or p.collection.split(" / ")))
             and (not kw or kw in p.title.lower() or kw in p.pdf_path.name.lower())
         ]
         self.zotero_table.setRowCount(len(filtered))
@@ -2474,8 +2581,8 @@ class MainWindow(QMainWindow):
         paper: LibraryPaper | None = cell.data(Qt.ItemDataRole.UserRole)
         if not paper:
             return
-        if not paper.pdf_path.is_file():
-            QMessageBox.warning(self, "文件不存在", f"原版 PDF 不存在或已被移动：\n{paper.pdf_path}")
+        if paper.pdf_path.suffix.lower() != ".pdf" or not paper.pdf_path.is_file():
+            QMessageBox.warning(self, "无法打开", f"请选择存在的 PDF 文件：\n{paper.pdf_path}")
             return
         open_path_in_os(paper.pdf_path)
 
@@ -2579,7 +2686,7 @@ class MainWindow(QMainWindow):
         return combo
 
     def _refresh_glossary_list(self) -> None:
-        files = list_glossary_files(GLOSSARY_DIR)
+        files = list_glossary_files(get_default_glossary_dir())
         selected_set = {str(Path(p).resolve()) for p in self.config.selected_glossaries}
 
         self.glossary_list.blockSignals(True)
@@ -2610,6 +2717,8 @@ class MainWindow(QMainWindow):
 
         if self.glossary_list.count() > 0:
             self.glossary_list.setCurrentRow(0)
+        else:
+            self._on_glossary_selected(None, None)
 
     def _on_glossary_check_changed(self, _checked: bool = False) -> None:
         checked_paths = [
@@ -2624,8 +2733,15 @@ class MainWindow(QMainWindow):
             self.glossary_table.setRowCount(0)
             return
         path = Path(str(current.data(Qt.ItemDataRole.UserRole)))
+        try:
+            self._check_glossary_path(path)
+            entries = load_glossary_csv(path)
+        except (OSError, RuntimeError, ValueError, csv.Error) as exc:
+            self.current_glossary_path = None
+            self.glossary_table.setRowCount(0)
+            self._append_log(f"[术语表] 无法读取 {path.name}：{exc}")
+            return
         self.current_glossary_path = path
-        entries = load_glossary_csv(path)
         self.glossary_table.setRowCount(len(entries))
         for row, entry in enumerate(entries):
             self.glossary_table.setItem(row, 0, QTableWidgetItem(entry.source))
@@ -2654,6 +2770,22 @@ class MainWindow(QMainWindow):
             return None
         return name
 
+    @staticmethod
+    def _check_glossary_path(path: Path) -> None:
+        root = get_default_glossary_dir().resolve()
+        if path.is_symlink() or path.suffix.lower() != ".csv" or not path.resolve().is_relative_to(root):
+            raise ValueError("路径不在当前术语表目录内或为符号链接，已拒绝操作。")
+
+    def _write_local_glossary(self, path: Path, entries: list[GlossaryItem]) -> bool:
+        try:
+            self._check_glossary_path(path)
+            with _atomic_output(path) as temp_path:
+                save_glossary_csv(temp_path, entries)
+            return True
+        except (OSError, RuntimeError, ValueError, csv.Error) as exc:
+            QMessageBox.warning(self, "术语表写入失败", str(exc))
+            return False
+
     def _on_new_glossary(self) -> None:
         name, ok = QInputDialog.getText(self, "新建术语表", "请输入术语表名称（如：氢内燃机专业术语）：")
         if not ok or not name.strip():
@@ -2662,19 +2794,15 @@ class MainWindow(QMainWindow):
         if not safe_name:
             QMessageBox.warning(self, "名称无效", "术语表名称不能包含路径分隔符或特殊非法字符。")
             return
-        base_dir = GLOSSARY_DIR.resolve()
-        target = (base_dir / safe_name).resolve()
-        if not target.is_relative_to(base_dir):
-            QMessageBox.warning(self, "路径越界", "非法术语表路径，已拒绝创建。")
-            return
+        target = get_default_glossary_dir() / safe_name
         if target.exists():
             reply = QMessageBox.question(
                 self, "术语表已存在", f"术语表 {safe_name} 已存在，是否清空并覆盖？"
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-        save_glossary_csv(target, [])
-        self._refresh_glossary_list()
+        if self._write_local_glossary(target, []):
+            self._refresh_glossary_list()
 
     def _on_import_glossary(self) -> None:
         src_file, _ = QFileDialog.getOpenFileName(self, "导入外部 CSV 术语表", "", "CSV 文件 (*.csv)")
@@ -2685,10 +2813,14 @@ class MainWindow(QMainWindow):
         if not safe_name:
             QMessageBox.warning(self, "文件名无效", f"无法导入非法文件名：{src.name}")
             return
-        base_dir = GLOSSARY_DIR.resolve()
-        dst = (base_dir / safe_name).resolve()
-        if not dst.is_relative_to(base_dir):
-            QMessageBox.warning(self, "路径越界", "非法目标路径，已拒绝导入。")
+        dst = get_default_glossary_dir() / safe_name
+        try:
+            entries = load_glossary_csv(src)
+        except (OSError, RuntimeError, ValueError, csv.Error) as exc:
+            QMessageBox.warning(self, "导入失败", f"无法读取术语表：{exc}")
+            return
+        if not entries:
+            QMessageBox.warning(self, "导入失败", "未找到有效词条，请检查 CSV 的原词和译文列。")
             return
         if dst.exists():
             reply = QMessageBox.question(
@@ -2696,20 +2828,22 @@ class MainWindow(QMainWindow):
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-        shutil.copy2(src, dst)
-        self._refresh_glossary_list()
+        if self._write_local_glossary(dst, entries):
+            self._refresh_glossary_list()
 
     def _on_delete_glossary(self) -> None:
-        if self.current_glossary_path is None:
+        path = self.current_glossary_path
+        if path is None:
             return
         reply = QMessageBox.question(
-            self, "确认删除", f"确定删除术语表 {self.current_glossary_path.name}？"
+            self, "确认删除", f"确定删除术语表 {path.name}？"
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
         try:
-            self.current_glossary_path.unlink(missing_ok=True)
-        except OSError as exc:
+            self._check_glossary_path(path)
+            path.unlink(missing_ok=True)
+        except (OSError, RuntimeError, ValueError) as exc:
             QMessageBox.warning(self, "删除失败", str(exc))
             return
         self._refresh_glossary_list()
@@ -2748,10 +2882,11 @@ class MainWindow(QMainWindow):
         return entries
 
     def _on_save_glossary(self) -> None:
-        if self.current_glossary_path is None:
+        path = self.current_glossary_path
+        if path is None:
             return
-        save_glossary_csv(self.current_glossary_path, self._collect_glossary_entries())
-        QMessageBox.information(self, "已保存", f"术语表已保存：{self.current_glossary_path.name}")
+        if self._write_local_glossary(path, self._collect_glossary_entries()):
+            QMessageBox.information(self, "已保存", f"术语表已保存：{path.name}")
 
     def _on_export_glossary(self) -> None:
         if self.current_glossary_path is None:
@@ -2823,33 +2958,73 @@ class MainWindow(QMainWindow):
         if self.edit_prof_key.text().strip() and self.edit_prof_url.text().strip():
             self._on_detect_models(silent=True)
 
+    def _reset_model_button(self) -> None:
+        self.btn_detect_models.setEnabled(self.config.active_profile().engine_type != "google")
+        self.btn_detect_models.setText("自动检测模型")
+
+    def _reset_test_button(self) -> None:
+        self.btn_test_api.setEnabled(True)
+        self.btn_test_api.setText("测试接口连通性")
+
+    def _invalidate_api_requests(self) -> None:
+        # 即使切回原方案或撤销文本编辑，也不能接受之前的响应。
+        self._api_revision += 1
+        self._reset_model_button()
+        self._reset_test_button()
+        self.api_status_hint.setStyleSheet("color: #57606a; font-size: 12px;")
+        self.api_status_hint.setText(self._default_api_hint)
+
+    def _api_request_context(self, sequence: int) -> _ApiRequestContext:
+        prof = self.config.active_profile()
+        return _ApiRequestContext(
+            sequence, self._api_revision,
+            (prof.id, prof.base_url, prof.api_key, prof.api_key_env, prof.engine_type),
+        )
+
+    def _start_api_request(
+        self, profile: ApiProfile, request: Callable[[], None], failed: Callable[[str], None]
+    ) -> None:
+        def report_error(exc: Exception) -> None:
+            if not self._shutting_down:
+                failed(sanitize_error_text(str(exc), profile.resolved_api_key()))
+
+        def worker() -> None:
+            try:
+                request()
+            except Exception as exc:
+                report_error(exc)
+
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception as exc:
+            report_error(exc)
+
     def _on_detect_models(self, silent: bool = False) -> None:
         self._save_ui_to_config()
         profile_snapshot = copy.deepcopy(self.config.active_profile())
-        target_pid = profile_snapshot.id
         self._models_fetch_seq += 1
-        req_seq = self._models_fetch_seq
+        context = self._api_request_context(self._models_fetch_seq)
         self.btn_detect_models.setEnabled(False)
         self.btn_detect_models.setText("检测中...")
         if not silent:
             self.api_status_hint.setStyleSheet("color: #1f6feb; font-size: 12px;")
             self.api_status_hint.setText("正在向服务商拉取可用模型列表...")
 
-        def worker():
+        def request() -> None:
             ok, models, msg = fetch_openai_models(profile_snapshot)
-            self.models_fetched.emit(target_pid, req_seq, ok, models, msg, silent)
+            self.models_fetched.emit(context, ok, models, msg, silent)
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._start_api_request(
+            profile_snapshot, request, lambda msg: self.models_fetched.emit(context, False, [], msg, silent)
+        )
 
     def _on_models_fetched(
-        self, target_pid: str, req_seq: int, ok: bool, models: list, msg: str, silent: bool
+        self, context: _ApiRequestContext, ok: bool, models: list, msg: str, silent: bool
     ) -> None:
-        if req_seq != self._models_fetch_seq:
+        if self._shutting_down or context.sequence != self._models_fetch_seq:
             return
-        self.btn_detect_models.setEnabled(True)
-        self.btn_detect_models.setText("自动检测模型")
-        # 防止异步检测期间用户切换了方案导致迟到响应覆盖其他服务商的模型列表
-        if self.config.active_profile_id != target_pid:
+        self._reset_model_button()
+        if context != self._api_request_context(self._models_fetch_seq):
             return
         if ok and models:
             current = self.combo_prof_model.currentText().strip()
@@ -2905,20 +3080,27 @@ class MainWindow(QMainWindow):
     def _on_test_api(self) -> None:
         self._save_ui_to_config()
         profile_snapshot = copy.deepcopy(self.config.active_profile())
+        self._connection_test_seq += 1
+        context = self._api_request_context(self._connection_test_seq)
         self.btn_test_api.setEnabled(False)
         self.btn_test_api.setText("测试中...")
         self.api_status_hint.setStyleSheet("color: #1f6feb; font-size: 12px;")
         self.api_status_hint.setText("正在验证 API Key、余额与模型连通性...")
 
-        def worker():
+        def request() -> None:
             ok, msg = test_openai_connection(profile_snapshot)
-            self.connection_tested.emit(ok, msg)
+            self.connection_tested.emit(context, ok, msg)
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._start_api_request(
+            profile_snapshot, request, lambda msg: self.connection_tested.emit(context, False, msg)
+        )
 
-    def _on_connection_tested(self, ok: bool, msg: str) -> None:
-        self.btn_test_api.setEnabled(True)
-        self.btn_test_api.setText("测试接口连通性")
+    def _on_connection_tested(self, context: _ApiRequestContext, ok: bool, msg: str) -> None:
+        if self._shutting_down or context.sequence != self._connection_test_seq:
+            return
+        self._reset_test_button()
+        if context != self._api_request_context(self._connection_test_seq):
+            return
         if ok:
             self.api_status_hint.setStyleSheet("color: #15803d; font-size: 12px;")
             self.api_status_hint.setText(msg)
@@ -2960,6 +3142,7 @@ class MainWindow(QMainWindow):
             "cancelled": ("已中止", "#9a3412"),
         }
 
+        self.history_table.clearSelection()
         self.history_table.setRowCount(len(items))
         for row, item in enumerate(items):
             ts_cell = QTableWidgetItem(item.created_at)
@@ -3173,7 +3356,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def check_updates(self, silent: bool = False) -> None:
         """检查 GitHub Releases 最新版本。"""
-        if self._shutting_down or self._update_dialog_open:
+        if self._shutting_down or self._update_dialog is not None:
             return
         if self._update_worker is not None and self._update_worker.isRunning():
             if not silent:
@@ -3219,18 +3402,24 @@ class MainWindow(QMainWindow):
         if silent and self.config.skipped_update_version == info.version:
             return
 
-        if self._update_dialog_open:
+        if self._update_dialog is not None:
             return
 
         self.status_bar.showMessage(f"发现新版本 v{info.version}", 6000)
-        self._update_dialog_open = True
+        dlg = UpdateDialog(
+            info,
+            github_mirror=self.config.github_mirror,
+            parent=self,
+            get_worker_pid=lambda: self._worker.active_worker_pid if self._worker else 0,
+        )
+        self._update_dialog = dlg
         try:
-            dlg = UpdateDialog(info, github_mirror=self.config.github_mirror, parent=self)
             dlg.skip_requested.connect(self._on_skip_update_version)
             dlg.install_ready.connect(self._quit_for_update)
             dlg.exec()
         finally:
-            self._update_dialog_open = False
+            self._update_dialog = None
+            dlg.deleteLater()
 
     def _on_skip_update_version(self, version: str) -> None:
         self.config.skipped_update_version = version
@@ -3315,16 +3504,10 @@ class MainWindow(QMainWindow):
         if self._tray is not None:
             self._tray.hide()
         self.close()
-        app = QApplication.instance()
-        if app is not None and not app.quitOnLastWindowClosed():
-            app.quit()
 
     def _quit_for_update(self) -> None:
         """收到安装器拉起通知后立即优雅释放桥接与翻译子进程并退出主进程，供静默安装覆盖文件。"""
         self.quit_application()
-        app = QApplication.instance()
-        if app is not None:
-            app.quit()
 
     def closeEvent(self, event) -> None:
         if (
@@ -3344,22 +3527,17 @@ class MainWindow(QMainWindow):
             self._save_ui_to_config()
             if self._tray is not None:
                 self._tray.hide()
-            self._stop_bridge()
+            if self._update_dialog is not None and self._update_dialog.isVisible():
+                self._update_dialog.reject()
             if self._worker is not None and self._worker.isRunning():
                 self._worker.stop_processing()
-                if not self._worker.wait(5000):
-                    # 翻译线程仍在强制清理子进程，保活等待结束避免析构运行中的 QThread
-                    _retain_thread_until_finished(self._worker)
+                _wait_for_thread(self._worker, 5000)
             if self._update_worker is not None and self._update_worker.isRunning():
                 self._update_worker.cancel()
-                try:
-                    self._update_worker.finished_ok.disconnect()
-                    self._update_worker.failed.disconnect()
-                except Exception:
-                    pass
-                self._update_worker.wait(1500)
-                self._update_worker = None
+                _wait_for_thread(self._update_worker, 1500)
+            self._update_worker = None
+            self._stop_bridge()
+            # 桌面入口关闭了 quitOnLastWindowClosed，等已排队的任务结果回写后再退出。
+            if QApplication.platformName() != "offscreen" or QThread.currentThread().loopLevel() > 0:
+                QTimer.singleShot(0, _quit_when_threads_finish)
         super().closeEvent(event)
-        app = QApplication.instance()
-        if app is not None and not app.quitOnLastWindowClosed():
-            app.quit()

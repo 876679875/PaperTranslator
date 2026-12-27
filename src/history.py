@@ -34,6 +34,9 @@ class TranslationHistoryItem:
 
     @property
     def primary_output_pdf(self) -> str:
+        for path in (self.dual_pdf, self.mono_pdf):
+            if path and Path(path).is_file():
+                return path
         return self.dual_pdf or self.mono_pdf
 
 
@@ -185,9 +188,10 @@ class HistoryStore:
         if kw:
             like = f"%{kw}%"
             clauses.append(
-                "(title LIKE ? OR source_pdf LIKE ? OR dual_pdf LIKE ? OR engine_name LIKE ? OR model_name LIKE ?)"
+                "(title LIKE ? OR source_pdf LIKE ? OR dual_pdf LIKE ? OR mono_pdf LIKE ? "
+                "OR engine_name LIKE ? OR model_name LIKE ?)"
             )
-            params.extend([like, like, like, like, like])
+            params.extend([like] * 6)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         safe_limit = max(1, min(2000, int(limit or 500)))

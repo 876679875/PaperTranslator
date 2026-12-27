@@ -89,7 +89,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          $out = uv run --no-sync pytest tests/ -k "not bridge_server and not mock_server" -v --tb=short 2>&1
+          $out = uv run --no-sync pytest tests/ -v --tb=short 2>&1
           $code = $LASTEXITCODE
           $out | ForEach-Object { Write-Host $_ }
           if ($code -ne 0) {
@@ -150,7 +150,8 @@ jobs:
             "",
             "### 安装说明",
             ("- **首次安装**：下载并运行 ``PaperTranslator-v" + $env:REL_VERSION + "-Setup.exe``（已内置离线 RapidOCR 模型、版面模型与常用中英文字体，开箱即用）。"),
-            ("- **已安装旧版**：在软件右上角点击「检查更新」自动升级，或直接运行 ``PaperTranslator-v" + $env:REL_VERSION + "-Update.exe``（仅覆盖主程序与翻译核心，保留本地配置与术语表）。"),
+            ("- **已安装 v1.5.4+**：运行库版本兼容时可运行增量包 ``PaperTranslator-v" + $env:REL_VERSION + "-Update.exe``，保留本地配置与术语表。"),
+            ("- **v1.5.3 及更早版本**：请运行完整包 ``PaperTranslator-v" + $env:REL_VERSION + "-Setup.exe``，或在软件内点击「检查更新」。"),
             "",
             ("<!-- runtime_revision:" + $env:REL_REV + " -->")
           )

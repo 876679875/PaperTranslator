@@ -138,7 +138,7 @@ uv sync --locked --group dev
 uv run python app.py
 
 # 3. 运行单元测试
-uv run pytest tests/ -k "not bridge_server and not mock_server" -v
+uv run pytest tests/ -v
 ```
 
 ### 发布新版本
@@ -147,8 +147,8 @@ uv run pytest tests/ -k "not bridge_server and not mock_server" -v
 1. 同步更新 `src/config.py`（`APP_VERSION`）、`pyproject.toml`、`version_info.txt` 中的版本号，并在下方 `## 更新日志` 补写 `### vX.Y.Z` 条目（若底层依赖或内置模型变化，同步递增 `RUNTIME_REVISION`）。
 2. 提交推送至 `main` 后打标签推送：
    ```powershell
-   git tag -a v1.5.5 -m "PaperTranslator v1.5.5"
-   git push origin v1.5.5
+   git tag -a v1.5.6 -m "PaperTranslator v1.5.6"
+   git push origin v1.5.6
    ```
 3. GitHub Actions（`windows-latest`）会自动完成单测、重建 Zotero XPI、拉取离线 RapidOCR 模型与 12 套中英文字体、通过 Inno Setup 6 编译 `Setup.exe` 与 `Update.exe`、发布 GitHub Release、回写 `latest.json` 到 `main` 分支并刷新 jsDelivr 缓存。
 
@@ -156,7 +156,7 @@ uv run pytest tests/ -k "not bridge_server and not mock_server" -v
 安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（`winget install JRSoftware.InnoSetup`）后运行：
 
 ```powershell
-uv run python build_release.py --version 1.5.5 --update-manifest
+uv run python build_release.py --version 1.5.6 --update-manifest
 ```
 
 若仅需生成本地免安装压缩包，可追加 `--portable-zip` 参数。
@@ -164,6 +164,15 @@ uv run python build_release.py --version 1.5.5 --update-manifest
 ---
 
 ## 更新日志
+
+### v1.5.6
+
+- **深度代码审计与稳定性全面加固（修复 47 项高/中/低风险隐患）**：
+  - **数据与配置保护**：修复勾选「输出到 Mendeley 双语导出目录」后重启时在表单未加载完成前触发保存清空 API Key 的高危隐患；增强配置文件容错与异常备份；安装器覆盖升级改为唯一备份目录并在安装中断时自动回滚恢复旧运行库。
+  - **专业术语表真正生效**：修复默认简体中文（`zh`）与 `BabelDOC`（`zh-CN`）语言代码不一致导致中文术语表被静默过滤的问题；兼容无表头 CSV 导入、路径含英文逗号，并隔离只读官方示例模板防止开发者编辑混入发布包。
+  - **参考文献、页眉与扫描件 OCR 精修**：修复 `Results and Discussion` / `Materials and Methods` 章节标题被误判为作者页眉、正文单条 DOI 被误判为参考文献、页中通栏 `References` 顺序错乱等问题；在界面新增「跳过参考文献与页眉」开关；修复旋转 PDF 坐标错位与中文 OCR 写入乱码，混合文档含空白图片页不再阻断正常页面翻译；支持不同服务商同名模型缓存隔离与俄语等全 Unicode 译文校验。
+  - **翻译队列、历史与 Zotero 联动加固**：严格按源文件名边界与目标语言匹配译文防跨论文误关联；密钥彻底与命令行参数分离；队列任务原子领取与单篇异常兜底防重复执行或卡死；修复翻译历史刷新残留选中行防误删、支持单语译文回退搜索；加固本地桥接防浏览器 CSRF / DNS 重绑定与任务枚举（100% 兼容现有 Zotero 插件）并校验 Zotero 附件路径边界。
+  - **自动更新可靠性升级**：检查更新与测速改用守护线程防阻塞静默安装退出、强制校验等待官方 API 确认、跳过已死镜像、防止分片连续热切丢片、混源哈希失败保底官方源独立重试，并增加下载逐跳 HTTPS/内网地址校验与安装前真实 Worker PID 检测。
 
 ### v1.5.5
 

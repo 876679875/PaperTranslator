@@ -28,7 +28,6 @@ data/logs/
 data/updates/
 data/engine_home/
 data/glossaries/*.csv
-!data/glossaries/通用科研术语表.csv
 
 # Local private handoff notes
 HANDOFF.md

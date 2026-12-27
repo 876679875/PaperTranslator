@@ -175,7 +175,7 @@ def get_default_data_dir() -> Path:
     return fallback
 
 
-APP_VERSION = "1.5.5"
+APP_VERSION = "1.5.6"
 GITHUB_REPO = "876679875/PaperTranslator"
 # 仅在打包底层依赖（PySide6 / babeldoc / rapidocr / 预置模型缓存 / 增量布局）变化时递增，用于区分轻量增量更新与完整安装包升级
 RUNTIME_REVISION = 3
@@ -196,6 +196,14 @@ BUNDLED_CACHE_DIR = PROJECT_ROOT / "bundled_cache" / "babeldoc"
 DATA_DIR = get_default_data_dir()
 GLOSSARY_DIR = DATA_DIR / "glossaries"
 DEFAULT_CONFIG_PATH = DATA_DIR / "config.json"
+
+
+def get_default_glossary_dir() -> Path:
+    return get_default_data_dir() / "glossaries"
+
+
+def get_default_engine_home_dir() -> Path:
+    return get_default_data_dir() / "engine_home"
 
 
 def normalize_reasoning_effort(effort: str) -> str:
@@ -630,6 +638,13 @@ def detect_default_mendeley_dir() -> str:
     return src
 
 
+def _safe_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 @dataclass
 class AppConfig:
     """应用全局配置。"""
@@ -660,6 +675,7 @@ class AppConfig:
     auto_check_update: bool = True
     github_mirror: str = ""
     skipped_update_version: str = ""
+    config_version: int = 2
 
     def active_profile(self) -> ApiProfile:
         """获取当前选中的接口配置。"""
@@ -689,6 +705,8 @@ class AppConfig:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "AppConfig":
+        version = _safe_int(raw.get("config_version"), 1)
+        selected = raw.get("selected_glossaries")
         builtin_defaults = default_api_profiles()
         builtin_by_id = {p.id: p for p in builtin_defaults}
         profiles_raw = raw.get("profiles")
@@ -711,10 +729,8 @@ class AppConfig:
                     if default_ref is not None
                     else ("google" if pid == "google_free" else "openai")
                 )
-                try:
-                    raw_timeout = int(item.get("timeout", default_ref.timeout if default_ref else 90))
-                except (TypeError, ValueError):
-                    raw_timeout = 90
+                raw_timeout = _safe_int(item.get("timeout"), default_ref.timeout if default_ref else 90)
+                qps = _safe_int(item.get("qps"), default_ref.qps if default_ref else 15)
                 profiles.append(
                     ApiProfile(
                         id=pid,
@@ -723,7 +739,7 @@ class AppConfig:
                         model=str(item.get("model", "")),
                         api_key=str(item.get("api_key", "")),
                         api_key_env=str(item.get("api_key_env", "")),
-                        qps=max(1, int(item.get("qps", 15))),
+                        qps=max(1, min(60, qps)),
                         engine_type=str(item.get("engine_type", default_engine)),
                         reasoning_effort=normalize_reasoning_effort(str(item.get("reasoning_effort", "default"))),
                         timeout=max(10, min(300, raw_timeout)),
@@ -745,7 +761,7 @@ class AppConfig:
                 new_name = legacy_name_map.get((prof.id, prof.name))
                 if new_name:
                     prof.name = new_name
-                if prof.id == "google_free" and prof.qps == 4:
+                if version < 2 and prof.id == "google_free" and prof.qps == 4:
                     prof.qps = 2
 
             # 自动补齐所有新增的官方内置预设（不改动用户原有配置与选中方案）
@@ -776,6 +792,7 @@ class AppConfig:
                 saved_mendeley_watch = det_watch or default_mendeley_export_dir()
 
         return cls(
+            config_version=max(2, version),
             active_profile_id=str(raw.get("active_profile_id", profiles[0].id)),
             profiles=profiles,
             lang_in=str(raw.get("lang_in", "en")),
@@ -794,12 +811,10 @@ class AppConfig:
             mendeley_watch_dir=saved_mendeley_watch,
             mendeley_source_dir=saved_mendeley_src,
             zotero_data_dir=saved_zotero,
-            selected_glossaries=[
-                str(p) for p in raw.get("selected_glossaries", []) if isinstance(p, str)
-            ],
+            selected_glossaries=[p for p in selected if isinstance(p, str)] if isinstance(selected, list) else [],
             custom_prompt=str(raw.get("custom_prompt", "")),
             bridge_enabled=bool(raw.get("bridge_enabled", True)),
-            bridge_port=int(raw.get("bridge_port", 18890)),
+            bridge_port=max(1024, min(65535, _safe_int(raw.get("bridge_port"), 18890))),
             minimize_to_tray=bool(raw.get("minimize_to_tray", True)),
             auto_check_update=bool(raw.get("auto_check_update", True)),
             github_mirror=str(raw.get("github_mirror", "")).strip(),
@@ -829,18 +844,24 @@ def sanitize_error_text(text: str, secret_key: str = "") -> str:
 def load_config(config_path: Path | None = None) -> AppConfig:
     """从本地 JSON 读取配置；若文件损坏则先自动备份，避免后续保存静默覆盖用户原配置。"""
     target_path = config_path if config_path is not None else get_default_config_path()
-    if not target_path.is_file():
-        return AppConfig()
     try:
+        if not target_path.is_file():
+            return AppConfig()
         raw = json.loads(target_path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return AppConfig.from_dict(raw)
-    except (OSError, json.JSONDecodeError, ValueError):
+        if not isinstance(raw, dict):
+            raise ValueError("配置根节点必须是 JSON 对象")
+        return AppConfig.from_dict(raw)
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, OverflowError):
         try:
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             backup_path = target_path.with_name(f"{target_path.name}.corrupt.{stamp}")
-            if not backup_path.exists():
-                shutil.copy2(target_path, backup_path)
+            counter = 1
+            while backup_path.exists():
+                backup_path = target_path.with_name(
+                    f"{target_path.name}.corrupt.{stamp}.{counter}"
+                )
+                counter += 1
+            shutil.copy2(target_path, backup_path)
         except OSError:
             pass
     return AppConfig()
@@ -904,9 +925,23 @@ def _build_api_opener(base_url: str) -> urllib.request.OpenerDirector:
 
 
 def _normalize_base_url(base_url: str) -> str:
-    cleaned = base_url.strip().rstrip("/")
+    cleaned = (base_url or "").strip().rstrip("/")
     cleaned = re.sub(r"/(?:chat/completions|messages)/?$", "", cleaned)
     return cleaned.rstrip("/")
+
+
+def _valid_api_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        return (
+            parsed.scheme in {"http", "https"}
+            and bool(parsed.hostname)
+            and not re.search(r"[\s\\\x00-\x1f\x7f]", url)
+            and not parsed.netloc.endswith(":")
+            and parsed.port != 0  # 访问 port 时同时校验格式和上限
+        )
+    except ValueError:
+        return False
 
 
 def _classify_api_http_error(status_code: int, body_text: str, secret_key: str = "") -> str:
@@ -981,6 +1016,8 @@ def fetch_openai_models(
     api_key = profile.resolved_api_key()
     if not base_url:
         return False, [], "Base URL 不能为空"
+    if not _valid_api_url(base_url):
+        return False, [], "Base URL 无效，请检查 http/https 协议、主机名和端口"
     if not api_key and not _is_loopback_url(base_url):
         return False, [], "请先填写 API Key（或配置对应环境变量）再自动检测模型"
 
@@ -997,8 +1034,8 @@ def fetch_openai_models(
     last_err = ""
     body: Any = None
     for url in _build_models_endpoints(base_url):
-        req = urllib.request.Request(url, headers=headers, method="GET")
         try:
+            req = urllib.request.Request(url, headers=headers, method="GET")
             with opener.open(req, timeout=timeout) as resp:
                 body = json.loads(resp.read().decode("utf-8", errors="replace"))
                 break
@@ -1068,6 +1105,8 @@ def test_openai_connection(profile: ApiProfile, timeout: float | None = None) ->
 
     if not base_url:
         return False, "Base URL 不能为空"
+    if not _valid_api_url(base_url):
+        return False, "Base URL 无效，请检查 http/https 协议、主机名和端口"
     if not model:
         return False, "模型名不能为空"
     if not api_key and not _is_loopback_url(base_url):
@@ -1100,12 +1139,12 @@ def test_openai_connection(profile: ApiProfile, timeout: float | None = None) ->
             }
         ).encode("utf-8")
 
-    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-    opener = _build_api_opener(base_url)
-    raw_timeout = float(timeout) if timeout is not None else float(getattr(profile, "timeout", 90) or 90)
-    eff_timeout = max(10.0, min(300.0, raw_timeout))
     t0 = time.perf_counter()
     try:
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        opener = _build_api_opener(base_url)
+        raw_timeout = float(timeout) if timeout is not None else float(getattr(profile, "timeout", 90) or 90)
+        eff_timeout = max(10.0, min(300.0, raw_timeout))
         with opener.open(req, timeout=eff_timeout) as resp:
             body = json.loads(resp.read().decode("utf-8", errors="replace"))
             ms = int(round((time.perf_counter() - t0) * 1000))

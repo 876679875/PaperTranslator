@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
+
+
+_LOCAL_HOST = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?", re.I | re.ASCII)
+_ACTIVE = {"queued", "running"}
+_MAX_HISTORY = 500
 
 
 @dataclass
@@ -34,24 +40,33 @@ class BridgeJobStore:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._jobs: dict[str, BridgeJob] = {}
-        self._order: list[str] = []
 
     def create(self, pdf_path: str, title: str, source: str = "zotero") -> BridgeJob:
+        with self._lock:
+            return self._insert(pdf_path, title, source)
+
+    def create_if_capacity(
+        self, pdf_path: str, title: str, source: str = "zotero", max_active: int = 200
+    ) -> BridgeJob | None:
+        with self._lock:
+            if self._active_count() >= max_active:
+                return None
+            return self._insert(pdf_path, title, source)
+
+    def _insert(self, pdf_path: str, title: str, source: str) -> BridgeJob:
         job = BridgeJob(
-            job_id=uuid.uuid4().hex[:12],
+            job_id=uuid.uuid4().hex,
             pdf_path=pdf_path,
             title=title or Path(pdf_path).stem,
             source=source,
         )
-        with self._lock:
-            self._jobs[job.job_id] = job
-            self._order.append(job.job_id)
-        return job
+        self._jobs[job.job_id] = job
+        return replace(job)
 
     def get(self, job_id: str) -> BridgeJob | None:
         with self._lock:
             job = self._jobs.get(job_id)
-            return BridgeJob(**asdict(job)) if job else None
+            return replace(job) if job else None
 
     def update(self, job_id: str, **kwargs) -> BridgeJob | None:
         with self._lock:
@@ -61,18 +76,22 @@ class BridgeJobStore:
             for key, value in kwargs.items():
                 if hasattr(job, key):
                     setattr(job, key, value)
-            return BridgeJob(**asdict(job))
+            if job.status not in _ACTIVE and len(self._jobs) > _MAX_HISTORY:
+                finished = [jid for jid, item in self._jobs.items() if item.status not in _ACTIVE]
+                for jid in finished[:-_MAX_HISTORY]:
+                    del self._jobs[jid]
+            return replace(job)
 
     def list_recent(self, limit: int = 50) -> list[dict]:
         with self._lock:
-            ids = self._order[-limit:]
-            return [asdict(self._jobs[jid]) for jid in reversed(ids) if jid in self._jobs]
+            return [asdict(job) for job in reversed(list(self._jobs.values())[-limit:])]
+
+    def _active_count(self) -> int:
+        return sum(job.status in _ACTIVE for job in self._jobs.values())
 
     def active_count(self) -> int:
         with self._lock:
-            return sum(
-                1 for job in self._jobs.values() if job.status in ("queued", "running")
-            )
+            return self._active_count()
 
 
 class LocalBridgeServer:
@@ -114,6 +133,19 @@ class LocalBridgeServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def parse_request(self) -> bool:
+                if not super().parse_request():
+                    return False
+                browser = any(h in self.headers for h in ("Origin", "Sec-Fetch-Site", "Sec-Fetch-Mode"))
+                hosts = self.headers.get_all("Host", [])
+                match = _LOCAL_HOST.fullmatch(hosts[0].strip()) if hosts else None
+                if browser or len(hosts) > 1 or (hosts and (
+                    not match or (match[1] and not 1 <= int(match[1]) <= 65535)
+                )):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "拒绝非本地客户端请求"})
+                    return False
+                return True
+
             def do_OPTIONS(self) -> None:
                 self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
                 self.end_headers()
@@ -128,10 +160,6 @@ class LocalBridgeServer:
                             "queue_size": store.active_count(),
                         },
                     )
-                    return
-
-                if path == "/api/jobs":
-                    self._send_json(HTTPStatus.OK, {"jobs": store.list_recent()})
                     return
 
                 if path.startswith("/api/jobs/"):
@@ -154,6 +182,11 @@ class LocalBridgeServer:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "未知接口"})
                     return
 
+                types = self.headers.get_all("Content-Type", [])
+                if len(types) != 1 or types[0].partition(";")[0].strip().lower() != "application/json":
+                    self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"ok": False, "error": "仅支持 application/json"})
+                    return
+
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                     if length < 0 or length > 64 * 1024:
@@ -164,17 +197,12 @@ class LocalBridgeServer:
                         return
                     body = self.rfile.read(length).decode("utf-8")
                     data = json.loads(body) if body else {}
+                    if not isinstance(data, dict):
+                        raise ValueError("请求体必须是 JSON 对象")
                 except (ValueError, json.JSONDecodeError) as exc:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
                         {"ok": False, "error": f"请求体 JSON 无效：{exc}"},
-                    )
-                    return
-
-                if store.active_count() >= 200:
-                    self._send_json(
-                        HTTPStatus.TOO_MANY_REQUESTS,
-                        {"ok": False, "error": "当前队列任务数已达上限（200），请等待完成后再提交"},
                     )
                     return
 
@@ -205,11 +233,17 @@ class LocalBridgeServer:
                     )
                     return
 
-                job = store.create(
+                job = store.create_if_capacity(
                     pdf_path=str(pdf_file.resolve()),
                     title=title or pdf_file.stem,
                     source=source,
                 )
+                if job is None:
+                    self._send_json(
+                        HTTPStatus.TOO_MANY_REQUESTS,
+                        {"ok": False, "error": "当前队列任务数已达上限（200），请等待完成后再提交"},
+                    )
+                    return
                 if on_new_job is not None:
                     on_new_job(job)
 

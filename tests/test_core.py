@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -133,7 +137,8 @@ def test_build_pdf2zh_command_and_redaction(tmp_path: Path) -> None:
     assert "--no-auto-extract-glossary" in cmd
     assert "--split-short-lines" in cmd
     assert "--disable-rich-text-translate" in cmd
-    assert "--glossaries" in cmd and str(glossary_file) in cmd
+    assert "--glossaries" not in cmd
+    assert cmd[cmd.index("--glossary") + 1] == str(glossary_file)
     assert "--custom-system-prompt" in cmd
 
     redacted = redact_command_for_log(cmd)
@@ -249,6 +254,13 @@ def test_scan_zotero_and_mendeley(tmp_path: Path) -> None:
     assert len(z_papers) == 1
     assert z_papers[0].title == "Transient Ignition Control Study"
     assert z_papers[0].collection == "瞬态点火"
+    assert z_papers[0].collections == ("瞬态点火",)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("INSERT INTO collections VALUES (2, '燃烧 / 点火')")
+        conn.execute("INSERT INTO collectionItems VALUES (2, 10)")
+    _, grouped = scan_zotero_library(z_dir)
+    assert set(grouped[0].collections) == {"瞬态点火", "燃烧 / 点火"}
+    assert "点火" not in grouped[0].collections
 
     # 构造 Mendeley 目录（包含普通文件名和 Mendeley Reference Manager 的 UUID 文件名）
     import fitz
@@ -269,6 +281,7 @@ def test_scan_zotero_and_mendeley(tmp_path: Path) -> None:
 
     m_papers = scan_mendeley_directory(m_dir)
     assert len(m_papers) == 2
+    assert all(p.collections == (p.collection,) for p in m_papers)
     titles = {p.title for p in m_papers}
     assert "paper_a" in titles
     assert "Transient Ignition of Hydrogen Internal Combustion Engine" in titles
@@ -299,6 +312,7 @@ def test_local_bridge_server_lifecycle(tmp_path: Path) -> None:
             created = json.loads(resp.read().decode("utf-8"))
         assert created["ok"] is True
         job_id = created["job_id"]
+        assert re.fullmatch(r"[0-9a-f]{32}", job_id)
         assert len(received) == 1
 
         store.update(job_id, status="done", dual_pdf=str(tmp_path / "bridge_test.zh.dual.pdf"))
@@ -308,6 +322,95 @@ def test_local_bridge_server_lifecycle(tmp_path: Path) -> None:
         assert detail["dual_pdf"].endswith("bridge_test.zh.dual.pdf")
     finally:
         server.stop()
+
+
+def test_bridge_rejects_browser_rebinding_and_enumeration(tmp_path):
+    pdf = tmp_path / "local.pdf"
+    pdf.touch()
+    store = BridgeJobStore()
+    server = LocalBridgeServer(0, store)
+    server.start()
+
+    def request(method, route, headers):
+        with closing(HTTPConnection("127.0.0.1", server.port, timeout=3)) as client:
+            body = json.dumps({"pdf_path": str(pdf)}) if method == "POST" else None
+            client.request(method, route, body, headers)
+            with client.getresponse() as response:
+                response.read()
+                return response.status
+
+    try:
+        for name in ("Origin", "Sec-Fetch-Site", "Sec-Fetch-Mode"):
+            assert request("GET", "/api/health", {name: ""}) == 403
+            assert request("POST", "/api/jobs", {name: "null", "Content-Type": "application/json"}) == 403
+        assert request("OPTIONS", "/api/jobs", {"Origin": "null"}) == 403
+        for host in ("localhost.example", "127.0.0.1@evil.test", "127.0.0.2", "[::1]:65536", "localhost:bad"):
+            assert request("GET", "/api/health", {"Host": host}) == 403
+        for host in ("localhost", "LOCALHOST:80", "127.0.0.1:18890", "[::1]", "[::1]:8888"):
+            assert request("GET", "/api/health", {"Host": host}) == 200
+        for headers in ({}, {"Content-Type": "text/plain"}, {"Content-Type": "application/jsonp"}):
+            assert request("POST", "/api/jobs", headers) == 415
+        assert store.active_count() == 0
+        headers = {"Content-Type": "Application/JSON; charset=UTF-8"}
+        assert request("POST", "/api/jobs", headers) == 202
+        assert request("GET", "/api/jobs?limit=10", {}) == 404
+        for _ in range(199):
+            store.create(str(pdf), "")
+        assert request("POST", "/api/jobs", headers) == 429
+    finally:
+        server.stop()
+
+
+def test_bridge_capacity_atomic_and_history_bounded():
+    store = BridgeJobStore()
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        jobs = list(pool.map(lambda i: store.create_if_capacity(f"{i}.pdf", "", max_active=5), range(100)))
+    active = [job.job_id for job in jobs if job]
+    assert len(active) == store.active_count() == 5
+    store.update(active[0], status="running")
+    finished = []
+    for i in range(505):
+        job = store.create(f"{i}.pdf", "")
+        store.update(job.job_id, status=("done", "failed", "cancelled")[i % 3])
+        finished.append(job.job_id)
+    assert all(store.get(jid) for jid in active)
+    assert store.get(finished[4]) is None and store.get(finished[5])
+    assert len(store.list_recent(1000)) == 505
+
+
+def test_attachment_paths_and_sqlite_snapshot(tmp_path):
+    from library_scanner import _copy_sqlite_snapshot, _resolve_attachment
+
+    root = tmp_path / "storage"
+    key = "ABCD1234"
+    (root / key).mkdir(parents=True)
+    target = root / key / "inside.PDF"
+    target.touch()
+    (root / "outside.pdf").touch()
+    (root / key / "fake.txt").touch()
+    assert _resolve_attachment(root, key, "storage:inside.PDF") == target
+    assert _resolve_attachment(root, key, str(target)) == target
+    for bad in ("../storage/ABCD1234", "BAD", "..", "ABCD1234/", ""):
+        assert _resolve_attachment(root, bad, "storage:inside.PDF") is None
+    for name in ("../outside.pdf", r"..\outside.pdf", r"\\server\share\a.pdf", "//host/share/a.pdf",
+                 str(root / "outside.pdf"), "fake.txt"):
+        assert _resolve_attachment(root, key, "storage:" + name) is None
+    for name in (r"\\server\share\a.pdf", "//host/share/a.pdf", str(root / key / "fake.txt")):
+        assert _resolve_attachment(root, key, name) is None
+
+    database = tmp_path / "live #1.sqlite"
+    with closing(sqlite3.connect(database)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE entries(n)")
+        writer.execute("INSERT INTO entries VALUES(1)")
+        writer.commit()
+        writer.execute("INSERT INTO entries VALUES(2)")
+        snapshot = _copy_sqlite_snapshot(database, root)
+        writer.commit()
+        assert not (root / (database.name + "-wal")).exists()
+        with closing(sqlite3.connect(snapshot)) as reader:
+            assert reader.execute("SELECT n FROM entries").fetchall() == [(1,)]
+            assert reader.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
 def test_zotero_xpi_package_contents() -> None:
@@ -840,3 +943,229 @@ def test_engine_worker_empty_output_and_chunk_guards(tmp_path: Path) -> None:
     )
     assert msg is None and is_err is False
     assert "压缩与字体整理" in translate_stage_name("post_save_finalize")
+
+
+def test_dynamic_directories_and_worker_glossaries(tmp_path, monkeypatch):
+    import config
+    import engine_worker as worker
+    import glossary
+    import runner
+
+    assert config.DATA_DIR == Path(os.environ["PBT_DATA_DIR"])
+    monkeypatch.setenv("PBT_DATA_DIR", str(tmp_path))
+    folder = tmp_path / "glossaries"
+    assert glossary.get_default_glossary_dir() == config.get_default_glossary_dir() == folder
+    assert config.get_default_engine_home_dir() == tmp_path / "engine_home"
+    assert runner.seed_bundled_babeldoc_cache(tmp_path / "empty") == 0
+    assert (tmp_path / "engine_home" / ".cache" / "babeldoc").is_dir()
+    template = config.ASSETS_DIR / "default_glossaries" / "通用科研术语表.csv"
+    starter, = glossary.list_glossary_files()
+    assert starter.read_bytes() == template.read_bytes()
+    assert starter.parent == folder
+    assert {glossary.normalize_babeldoc_lang(x) for x in ("zh", "zh-CN", "ZH_hans")} == {"zh-CN"}
+    assert glossary.normalize_babeldoc_lang("zh-Hant") == "zh-TW"
+    assert glossary.normalize_babeldoc_lang("ko") == glossary.normalize_babeldoc_lang("ko-KR") == "ko-KR"
+
+    first = folder / "A,B.csv"
+    first.write_text("engine,发动机\nfilter,过滤器,zh-Hans\nengine,引擎,zh-TW\nfuel,연료,ko\n", encoding="utf8")
+    legacy = folder / "old.csv"
+    legacy.write_text("source,target,tgt_lng\ncycle,循环,zh\n", encoding="utf8")
+    cfg = AppConfig(selected_glossaries=[str(starter), str(first)], skip_references=False)
+    args, secret = runner._build_worker_args_and_secret(tmp_path / "test.pdf", tmp_path, cfg)
+    assert not secret and args.count("--glossary") == 2 and "--translate-references" in args
+    parsed = worker._build_parser().parse_args([*args, "--glossaries", str(legacy)])
+    tables = worker._load_worker_glossaries(parsed, "zh-CN")
+    assert [table.name for table in tables] == [starter.stem, first.stem, legacy.stem]
+    assert tables[0].get_active_entries_for_text("ground truth") == [("ground truth", "真值")]
+    assert [(e.source, e.target, e.target_language) for e in tables[1].entries] == [
+        ("engine", "发动机", "zh-CN"), ("filter", "过滤器", "zh-CN")
+    ]
+    assert worker._load_worker_glossaries(parsed, "ko-KR")[0].entries[0].target == "연료"
+    assert worker._load_worker_glossaries(parsed, "zh-TW")[0].entries[0].target == "引擎"
+    cfg.skip_references = True
+    assert "--translate-references" not in runner._build_worker_args_and_secret(starter, tmp_path, cfg)[0]
+
+
+def test_glossary_rejects_links_and_resolved_escapes(tmp_path, monkeypatch):
+    import glossary
+
+    directory = tmp_path / "terms"
+    directory.mkdir()
+    keep = directory / "ok.csv"
+    link = directory / "link.csv"
+    escape = directory / "escape.csv"
+    for path in (keep, link, escape):
+        path.touch()
+    # Windows 无创建链接权限时也覆盖链接与解析越界两种分支。
+    real_resolve = Path.resolve
+    real_link = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda p: p == link or real_link(p))
+    monkeypatch.setattr(Path, "resolve", lambda p, **kw: tmp_path / "outside.csv" if p == escape else real_resolve(p, **kw))
+    assert glossary.list_glossary_files(directory) == [keep]
+
+
+def test_exact_stem_language_and_no_stale_fallback(tmp_path):
+    from runner import find_existing_outputs
+
+    src = tmp_path / "paper.pdf"
+    src.touch()
+    for name in ("paper2.dual.pdf", "paper2.zh.mono.pdf", "paper.no_watermark.zh-TW.dual.pdf", "paper-en-mono.pdf"):
+        (tmp_path / name).touch()
+    assert find_existing_outputs(src, tmp_path, "zh") == (None, None)
+    dual = tmp_path / "paper.no_watermark.zh-CN.dual.pdf"
+    mono = tmp_path / "paper-zh-mono.pdf"
+    dual.touch()
+    mono.touch()
+    (tmp_path / "paper-dual.pdf").touch()
+    assert find_existing_outputs(src, tmp_path, "zh-Hans") == (dual, mono)
+    before = snapshot_pdf_mtimes(tmp_path)
+    (tmp_path / "paper20.dual.pdf").touch()
+    (tmp_path / "paper.ja.dual.pdf").touch()
+    assert detect_new_outputs(src, tmp_path, before, "zh") == (None, None)
+    os.utime(mono, (before[mono] + 1, before[mono] + 1))
+    assert detect_new_outputs(src, tmp_path, before, "zh") == (None, mono)
+    special = tmp_path / "a[1]+.pdf"
+    (tmp_path / "a1.dual.pdf").touch()
+    assert find_existing_outputs(special, tmp_path) == (None, None)
+    special_out = tmp_path / "a[1]+.dual.pdf"
+    special_out.touch()
+    assert find_existing_outputs(special, tmp_path) == (special_out, None)
+
+
+@pytest.mark.parametrize("produce_mono", [False, True])
+def test_runner_env_finish_and_malformed_events(tmp_path, monkeypatch, produce_mono):
+    import io
+    import runner
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("PBT_DATA_DIR", str(tmp_path))
+    source = tmp_path / "article.pdf"
+    source.touch()
+    dual = tmp_path / "worker-reported.pdf"
+    mono = tmp_path / "article.zh-CN.mono.pdf"
+    mono.touch()  # 原有单语版不能补足本次输出
+    profile = ApiProfile("custom", "test", "https://example.test", "model", api_key="test-secret-12345")
+    cfg = AppConfig(profiles=[profile], keep_mono=True, skip_existing=False, custom_prompt="--openai-api-key")
+    args, secret = runner._build_worker_args_and_secret(source, tmp_path, cfg)
+    assert args[-1] == "--openai-api-key" and secret == profile.api_key and secret not in args
+    events = [
+        {"type": "stage", "overall_progress": "oops"},
+        {"type": "progress_update", "stage_current": ["oops"]},
+        {"type": "progress_update", "stage_total": float("inf")},
+        {"type": "info", "message": "继续读取"},
+        {"type": "finish", "dual_pdf": str(dual), "total_seconds": 5.2},
+    ]
+    stdout = io.StringIO("".join(runner.EVENT_PREFIX + json.dumps(event) + "\n" for event in events))
+    proc = Mock(stdout=stdout)
+    proc.wait.return_value = 0
+
+    def launch(cmd, **kwargs):
+        assert secret not in " ".join(cmd)
+        assert kwargs["env"]["PBT_OPENAI_API_KEY"] == secret
+        assert kwargs["env"]["HOME"] == str(tmp_path / "engine_home")
+        dual.touch()
+        (tmp_path / "article.zh.dual.pdf").touch()
+        if produce_mono:
+            os.utime(mono, (1000000000, 2000000000))
+        return proc
+
+    monkeypatch.setattr(runner, "build_pdf2zh_command", lambda *a: pytest.fail("不应构造含密钥的旧命令"))
+    monkeypatch.setattr(runner.subprocess, "Popen", launch)
+    logs = []
+    result = runner.TranslationRunner().run_single(source, cfg, on_log=logs.append, on_raw_log=logs.append)
+    assert stdout.closed and proc.wait.call_args.kwargs["timeout"] > 0
+    assert "继续读取" in logs and secret not in "".join(logs)
+    assert result.success is produce_mono
+    if produce_mono:
+        assert (result.dual_pdf, result.mono_pdf, result.duration_sec) == (dual, mono, 5.2)
+    else:
+        assert "单语版" in result.error
+
+
+def test_cancellation_before_and_during_worker(tmp_path, monkeypatch):
+    import runner
+    import time
+
+    src = tmp_path / "input.pdf"
+    src.touch()
+    cancel = threading.Event()
+    cancel.set()
+    cfg = AppConfig()
+    task = runner.TranslationRunner(cancel)
+    assert task.run_single(src, cfg).cancelled and cancel.is_set()
+    assert runner.TranslationRunner().run_single(src, cfg, cancel_event=cancel).cancelled
+    assert cancel.is_set()
+
+    # 真正的静默 worker 会阻塞 readline，外部事件仍须使其快速结束。
+    cancel.clear()
+    worker = tmp_path / "silent.py"
+    worker.write_text("import time\nprint('ready', flush=True)\ntime.sleep(10)", encoding="utf8")
+    monkeypatch.setattr(runner, "ENGINE_WORKER_SCRIPT", worker)
+    started = time.monotonic()
+    result = task.run_single(src, cfg, on_raw_log=lambda text: cancel.set() if text == "ready" else None)
+    assert result.cancelled and cancel.is_set() and task._proc is None
+    assert time.monotonic() - started < 6
+
+
+def test_runner_cleanup_after_read_error(tmp_path, monkeypatch):
+    import io
+    import runner
+    from unittest.mock import Mock
+
+    class BrokenPipe(io.StringIO):
+        def __next__(self):
+            raise OSError("pipe broken")
+
+    src = tmp_path / "input.pdf"
+    src.touch()
+    proc = Mock(stdout=BrokenPipe())
+    proc.wait.side_effect = [runner.subprocess.TimeoutExpired("worker", 2), -1]
+    task = runner.TranslationRunner()
+    kill = Mock()
+    monkeypatch.setattr(task, "_kill_process_tree", kill)
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **kw: proc)
+    result = task.run_single(src, AppConfig())
+    assert not result.success and "pipe broken" in result.error
+    assert proc.stdout.closed and task._proc is None and kill.called
+    assert all(call.kwargs.get("timeout") for call in proc.wait.call_args_list)
+
+
+def test_batch_cancel_during_launch_reaps_process(tmp_path, monkeypatch):
+    import io
+    import runner
+    from unittest.mock import Mock
+
+    src = tmp_path / "input.pdf"
+    src.touch()
+    event = threading.Event()
+    proc = Mock(stdout=io.StringIO())
+    proc.wait.return_value = -1
+
+    def launch(*args, **kwargs):
+        event.set()
+        return proc
+
+    task = runner.TranslationRunner()
+    kill = Mock()
+    monkeypatch.setattr(task, "_kill_process_tree", kill)
+    monkeypatch.setattr(runner.subprocess, "Popen", launch)
+    assert task.run_single(src, AppConfig(), cancel_event=event).cancelled
+    kill.assert_called_once_with(proc)
+    assert proc.stdout.closed and event.is_set() and task._proc is None
+    assert proc.wait.call_args.kwargs["timeout"] > 0
+
+
+def test_locked_snapshot_retries_are_bounded(tmp_path, monkeypatch):
+    import library_scanner
+
+    database = tmp_path / "locked.sqlite"
+    destination = tmp_path / "snapshot"
+    destination.mkdir()
+    delays = []
+    monkeypatch.setattr(library_scanner.time, "sleep", delays.append)
+    with closing(sqlite3.connect(database)) as writer:
+        writer.execute("CREATE TABLE entries(n)")
+        writer.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError):
+            library_scanner._copy_sqlite_snapshot(database, destination)
+        assert len(delays) == 2
